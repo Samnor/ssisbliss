@@ -534,11 +534,13 @@ def _component(flow: str, i: int, comp: tuple) -> tuple[str, list[str], list[str
         inputs = "".join(f'<inputColumn name="{a}"><properties>{_props(JoinToReferenceColumn=b)}</properties></inputColumn>'
                          for a, b in joins)
         cols = [(c, {"CopyFromReferenceColumn": c}) for c in returned]
-        return element("Microsoft.Lookup", _props(SqlCommand=query, NoMatchBehavior={"ignore": 0, "redirect": 1,
-                                                                                    "fail": 2}[no_match]),
+        # as SSIS saves it: no match is an error (NoMatchBehavior 0) that the match output ignores, or a row sent
+        # to the no match output (1)
+        ignore = ' errorRowDisposition="IgnoreFailure"' if no_match == "ignore" else ""
+        return element("Microsoft.Lookup", _props(SqlCommand=query, NoMatchBehavior=1 if no_match == "redirect" else 0),
                        conn(db) + f"<inputs><input name=\"Lookup Input\"><inputColumns>{inputs}</inputColumns></input></inputs>",
-                       f'<output name="Lookup Match Output"><outputColumns>{output_columns(cols)}</outputColumns></output>'), \
-            [db], []
+                       f'<output name="Lookup Match Output"{ignore}><outputColumns>{output_columns(cols)}</outputColumns>'
+                       f'</output>'), [db], []
     if kind == "split":
         outs = "".join(f'<output name="{o}"><properties>{_props(Expression=c, FriendlyExpression=c)}</properties></output>'
                        for o, c in comp[1])
@@ -556,6 +558,12 @@ def _component(flow: str, i: int, comp: tuple) -> tuple[str, list[str], list[str
     raise ValueError(kind)
 
 
+# the output each kind of component passes its rows on by
+_OUTPUT = {"src": "OLE DB Source Output", "derived": "Derived Column Output", "convert": "Data Conversion Output",
+           "lookup": "Lookup Match Output", "split": "Conditional Split Default Output", "agg": "Aggregate Output 1",
+           "filesrc": "Flat File Source Output"}
+
+
 def dtsx(name: str, spec: dict) -> bytes:
     dbs, files, body = [], [], []
 
@@ -571,19 +579,30 @@ def dtsx(name: str, spec: dict) -> bytes:
                     f'xmlns:SQLTask="www.microsoft.com/sqlserver/dts/tasks/sqltask" SQLTask:Connection="{_id(task[1])}" '
                     f'SQLTask:SqlStatementSource={quoteattr(sql)} /></DTS:ObjectData></DTS:Executable>')
         if kind == "flow":
-            flow, comps = f"Flow {i}", []
+            flow, comps, paths = f"Flow {i}", [], []
+
+            def path(a: str, out: str, b: str) -> None:
+                paths.append(f'<path refId="Package\\{flow}.Paths[{escape(out)}]" name="{escape(out)}" '
+                             f'startId="Package\\{flow}\\{a}.Outputs[{escape(out)}]" '
+                             f'endId="Package\\{flow}\\{b}.Inputs[Input]" />')
+            before = None
             for j, c in enumerate(task[1], 1):
                 xml, d, f = _component(flow, j, c)
                 comps.append(xml)
                 dbs.extend(d)
                 files.extend(f)
+                me = f"{c[0].capitalize()} {j}"
+                if before:
+                    path(*before, me)
+                before = (me, _OUTPUT.get(c[0], "Output"))
                 if c[0] == "split" and c[2]:
                     xml, d, _ = _component(flow, 100 + j, ("dst", *c[2]))
                     comps.append(xml)
                     dbs.extend(d)
+                    path(me, c[1][0][0], f"Dst {100 + j}")
             return (f'<DTS:Executable DTS:refId="{prefix}\\{flow}" DTS:ExecutableType="Microsoft.Pipeline" '
                     f'DTS:ObjectName="{flow}"><DTS:ObjectData><pipeline version="1"><components>{"".join(comps)}'
-                    f'</components></pipeline></DTS:ObjectData></DTS:Executable>')
+                    f'</components><paths>{"".join(paths)}</paths></pipeline></DTS:ObjectData></DTS:Executable>')
         if kind == "exec":
             return (f'<DTS:Executable DTS:refId="{prefix}\\Run {task[1]}" DTS:ExecutableType="Microsoft.ExecutePackageTask" '
                     f'DTS:ObjectName="Run {task[1]}"><DTS:ObjectData><ExecutePackageTask><UseProjectReference>True'

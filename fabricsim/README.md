@@ -33,6 +33,15 @@ uv run ssisbliss migrate-verify --answer lab/mock-answer.json --dir /tmp/estate/
 uv run python fabricsim/sim.py down
 ```
 
+To check a generated translation instead of the hand-written one, write it and build it in place of
+`dbt_mock`. Then run the same `migrate-verify`:
+
+```bash
+uv run ssisbliss migrate-dbt --dir /tmp/estate/mock/ssis --sql /tmp/estate/mock/sql --map MOCK_DW_ARCHIVE=gold/history \
+    --out /tmp/estate-dbt --name mock_estate
+(cd /tmp/estate-dbt && DBT_PROFILES_DIR=. "$OLDPWD/fabricsim/.venv/bin/dbt" build --target fabricsim)
+```
+
 `lab/mock-answer.json` is the answer key: every table the old packages wrote, from running them on real SSIS
 (`lab/lab.py mock`). `dbt_mock/` is the estate translated to dbt by hand. It is the reference a generated
 translation will be measured against.

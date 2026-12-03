@@ -1,6 +1,7 @@
 """Migration to Microsoft Fabric: how the estate's databases map onto a medallion architecture."""
 from __future__ import annotations
 
+import re
 from collections import Counter
 from pathlib import Path
 
@@ -140,6 +141,56 @@ def cmd_migrate_layers(a) -> Reply:
         nxt.append("ssisbliss " + shlex.join([*a.invocation.argv, "--format", "toml"]))
     return reply({"summary": doc.pop("summary"), "source": source, **doc,
                   **({"note": "; ".join(notes)} if notes else {}), **({"next": nxt} if nxt else {})})
+
+
+def cmd_migrate_dbt(a) -> Reply:
+    """A dbt project from the estate: what migrate-layers maps, with the loads translated."""
+    import shlex
+
+    from .. import dbtgen, layers
+    settings = settings_from(a)
+    if settings.transform != "dbt":
+        raise ValueError(f"{settings.source} sets transform = {settings.transform!r}: migrate-dbt writes a dbt project")
+    if settings.adapter != "fabric":
+        raise ValueError(f"migrate-dbt writes T-SQL for dbt-fabric; {settings.source} sets the adapter "
+                         f"{settings.adapter!r} (Spark SQL for Lakehouses is not written yet)")
+    out = Path(a.out)
+    if out.exists() and not out.is_dir():
+        raise ValueError(f"--out {a.out}: a file, not a folder")
+    if out.is_dir() and any(out.iterdir()) and not a.force:
+        raise ValueError(f"--out {a.out} holds files: give an empty folder, or --force to write over them")
+    packages, source = read_estate(a)
+    procedures, ddl = {}, {}
+    for d in a.sql:
+        if not Path(d).is_dir():
+            raise ValueError(f"--sql {d}: not a folder (give the database project's folder)")
+        procedures |= layers.read_procedures(Path(d))
+        ddl |= dbtgen.read_tables(Path(d))
+    if not re.fullmatch(r"[a-z_][a-z0-9_]*", a.name):
+        raise ValueError(f"--name {a.name!r}: a dbt project name is lower case letters, digits and _")
+    result = dbtgen.scaffold(packages, settings, procedures, ddl, a.name)
+    for rel, text in result["files"].items():
+        path = out / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    models = result["models"]
+    count = Counter(m.status for m in models)
+    notes = []
+    if not a.sql:
+        notes.append("no --sql: procedures are not followed and columns are not typed; give the database project")
+    nxt = [f"(cd {shlex.quote(str(out))} && dbt build)"]
+    nxt.append("ssisbliss migrate-verify --answer ANSWER.json " + " ".join(
+        f"{flag} {shlex.quote(v)}" for flag, vs in (("--dir", a.dir), ("--sql", a.sql), ("--map", a.map)) for v in vs)
+        + " --target SERVER")
+    return reply({
+        "summary": f"{len(models)} models and snapshots written to {out}: {count['translated']} translated, "
+                   f"{count['review']} to review, {count['draft']} drafts",
+        "source": source, "out": str(out),
+        "models": [{"model": m.path, "table": m.table, "status": m.status, "loads": m.loads,
+                    **({"todo": m.todo} if m.todo else {}), **({"warehouse": m.warehouse} if m.warehouse else {}),
+                    **({"notes": m.notes} if m.notes else {})} for m in models],
+        "files": sorted(set(result["files"]) - {m.path for m in models}),
+        **({"note": "; ".join(notes)} if notes else {}), "next": nxt})
 
 
 def _estate_map(a) -> tuple[dict, dict[str, set[str]]]:

@@ -137,7 +137,11 @@ The dbt-specific findings are `dbt_name_collision` (model names are unique acros
 `needs_landing` (dbt reads only what is in Fabric, so a silver or gold load that reads a source system needs
 that table landed in bronze first).
 
-## 6. Verify a translation
+## 6. Translate, then verify
+
+`ssisbliss migrate-dbt --dir ... --sql ... --out ../estate-dbt` writes the dbt project from the same mapping: a
+model or snapshot per table, with its load translated (docs/fabric-migration.md). Start with the `draft` models,
+then the `review` ones. Keep the project in its own repository, not in this one.
 
 To check translated loads without Fabric, see [fabricsim/README.md](../fabricsim/README.md). It runs Fabric's
 items as databases in a local SQL Server, runs the dbt project there, and uses `ssisbliss migrate-verify` to

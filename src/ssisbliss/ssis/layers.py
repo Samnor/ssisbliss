@@ -169,10 +169,25 @@ def _parse(sql: str) -> list:
         return out
 
 
+def flatten(trees: list) -> list:
+    """Statements, with those inside IF ... BEGIN ... END taken out of their block (IF NOT EXISTS (...) BEGIN
+    INSERT ... END loads a table once)."""
+    from sqlglot import exp
+    out = []
+    for t in trees:
+        if isinstance(t, exp.IfBlock):
+            out += flatten([t.args.get("true"), t.args.get("false")])
+        elif isinstance(t, exp.Block):
+            out += flatten(t.expressions)
+        elif isinstance(t, (str, exp.Expression)):
+            out.append(t)
+    return out
+
+
 def _sql_statements(sql: str) -> list[tuple[frozenset[str], frozenset[str], str | None]]:
     """(reads, writes, shape) per statement, reads also for statements that write nothing. A temp table carries
     what was read to fill it to the statements that read it. A hand-written SCD type 2 is shaped scd."""
-    trees = _parse(sql)
+    trees = flatten(_parse(sql))
     scd = _scd2_tables([t for t in trees if not isinstance(t, str)])
     temps: dict[str, frozenset[str]] = {}
     out = []

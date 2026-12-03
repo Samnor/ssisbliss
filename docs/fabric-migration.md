@@ -112,6 +112,42 @@ ssisbliss migrate-layers --dir /tmp/estate/mock/ssis --sql /tmp/estate/mock/sql
 In the AWS lab, `python lab/lab.py mock` builds the same estate on SQL Server 2019 and runs its packages on real SSIS.
 It writes the answer key, `lab/mock-answer.json`, and checks the roles read back from the catalog.
 
+## Translating to dbt: `ssisbliss migrate-dbt`
+
+```bash
+ssisbliss migrate-dbt --dir path/to/ssis --sql path/to/database-project --out path/to/dbt-project
+```
+
+It writes a dbt project for dbt-fabric from the same mapping as `migrate-layers --tables`. Bronze and the archives
+become sources, and each silver and gold table gets a model or snapshot with its package's load translated to
+T-SQL. It writes files below `--out` and changes no server.
+
+| The load | The model |
+|---|---|
+| `INSERT ... SELECT` | its SELECT. CTEs are kept and temp tables (`#x`) become CTEs. Several loads into one table are joined with `UNION ALL` |
+| `MERGE` | an `incremental` model on the MERGE's key. An IDENTITY key keeps its numbers, and new rows get the next ones |
+| a hand-written SCD type 2: an `UPDATE` that closes current rows, then an `INSERT` of new ones | a `check` snapshot on the compared columns, and a model over it with the old key and validity columns |
+| a data flow | CTEs, one per component. Supported: OLE DB source, Derived Column, Data Conversion, Lookup, Conditional Split, Aggregate, Multicast, Row Count and Sort. SSIS expressions become T-SQL |
+
+Each model gives its columns the old table's types, as a Fabric Warehouse has them. A data flow's decimals are
+cut to the column's scale, because SSIS cuts them; T-SQL would round them. A Lookup that ignores rows with no match
+becomes a `left join`, and one that fails on them becomes a `join`. A Conditional Split output keeps the rows
+whose first true condition is its own, as in SSIS.
+
+What a Warehouse does not run is rewritten where the rewrite is sure:
+- `FORMAT` with a date pattern becomes `CONVERT` with a style.
+- Rows counted from system views come from `ssisbliss_rows()`, a macro of generated rows.
+
+Anything else is reported. Tests come from what the old tables enforced: `not_null` and `unique` from NOT NULL
+columns, primary keys and MERGE keys. A Warehouse does not enforce keys.
+
+Every model starts with the package and task that loaded the old table, and with what to check (`NOTE`,
+`WAREHOUSE`, `TODO`). Each model has a status in the output and in the project's `README.md`:
+- `translated`: nothing to check.
+- `review`: translated, with something to check.
+- `draft`: some of the load could not be translated and is marked TODO. Examples: a Script component, a Union
+  All, a variable in an expression, or a table outside the layers.
+
 ## Verifying a migration: `ssisbliss migrate-verify`
 
 ```bash
@@ -241,13 +277,24 @@ Learned so far:
 
   After these changes, all 30 tables are the same, two of them to the microsecond.
 
+**2026-12-03, a generated translation.** `migrate-dbt` translated the mock estate into 16 models and a snapshot,
+with no drafts. `dbt build` on fabricsim ran 80 models, snapshots and tests without an error. `migrate-verify`
+found all 30 tables the same as the answer key, as the hand-written translation does. Getting there taught us:
+  - **varchar counts bytes in UTF-8.** In a Fabric item, `CAST(N'Åsa Öberg' AS varchar(9))` gives `Åsa Öbe`
+    without an error. `nvarchar(n)` therefore becomes `varchar(4n)`, not `varchar(n)` as the type tables suggest.
+  - **A load inside `IF NOT EXISTS (...) BEGIN ... END` was missing from the layer map.** That is the shape of a
+    load that runs once, here a date dimension. `migrate-layers` now reads statements inside IF blocks.
+  - **Read a Lookup as SSIS saves it.** The mock wrote "ignore no match" as `NoMatchBehavior 0`. SSIS saves that
+    as an error that the match output ignores (`errorRowDisposition="IgnoreFailure"`); without it, a row with no
+    match fails the load. The mock now writes it as SSIS does, with paths between components. Read that way, the
+    difference is a `left join` or a `join`.
+  - **The mechanical part works.** The rules that made the hand translation right now come from the files: cut
+    decimals in data flows, follow staging copies to what they copy, name tables as they are, and replace
+    `FORMAT` and system views. What is left for a person is in each model's NOTE lines.
+
 Next, and still without Fabric:
-- A Lakehouse with real Delta (Spark, or DuckDB with delta) for dbt-fabricspark, where silver and gold are
-  Lakehouses.
-- A dbt scaffold from the mapping: `sources.yml` for bronze, model and snapshot files with the packages' SQL
-  translated (T-SQL for dbt-fabric, Spark SQL for dbt-fabricspark), and tests from what SSIS enforces (lookups
-  become relationships tests, MERGE keys unique tests).
-  The scaffold's output is measured with `migrate-verify` against the same answer key, and compared with
-  `fabricsim/dbt_mock`.
-- T-SQL that the Warehouse does not support, found in the translated models before they run: the simulator
-  accepts what SQL Server accepts.
+- The mock's packages as SSIS saves them: `lab/lab.py mock` keeps the built `.ispac` files, so `migrate-dbt`
+  reads lineage ids and column mappings from real packages, not only from the mock's files.
+- Spark SQL for dbt-fabricspark, where silver and gold are Lakehouses.
+- T-SQL that the Warehouse does not support, found in every model, not only the rewrites `migrate-dbt` knows:
+  the simulator accepts what SQL Server accepts.

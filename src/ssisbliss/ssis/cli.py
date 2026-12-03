@@ -16,7 +16,7 @@ from .commands.about import GUIDE_TOPICS, cmd_commands, cmd_guide
 from .commands.common import Reply, _catalog  # noqa: F401 - _catalog: used by lab tools
 from .commands.deploys import (cmd_activity, cmd_build, cmd_deploy_packages, cmd_deploy_project, cmd_pull,
                                cmd_remove_packages, cmd_rollback, cmd_status, cmd_strays)
-from .commands.migrate import cmd_migrate_layers, cmd_migrate_verify
+from .commands.migrate import cmd_migrate_dbt, cmd_migrate_layers, cmd_migrate_verify
 from .commands.read import cmd_deps, cmd_executions, cmd_health, cmd_inspect, cmd_outline, cmd_slow, cmd_versions
 from .commands.skill import cmd_install_skill, skill_text  # noqa: F401 - skill_text: used by the climb
 from .commands.sqlcode import _oledb_providers, cmd_format, cmd_lint, cmd_sql_diff  # noqa: F401 - lab tools
@@ -158,6 +158,24 @@ def parser() -> argparse.ArgumentParser:
                    help="mermaid: the databases grouped by layer; toml: the mapping as a [migration] section to review "
                         "and keep in ssisbliss.toml")
     s.set_defaults(fn=cmd_migrate_layers)
+
+    what = "write a dbt project from the estate: sources for bronze, models and snapshots for silver and gold"
+    s = sub.add_parser("migrate-dbt", help=what, description=what + ". Reads the SSIS projects (--dir) and the "
+                       "database project (--sql: procedures, and the tables' columns and keys) and writes files below "
+                       "--out only; changes no server. The packages' loads become T-SQL for dbt-fabric: INSERT ... "
+                       "SELECT, MERGE (incremental), a hand-written SCD type 2 (a snapshot) and data flows. A model "
+                       "the translation could not finish is a draft with TODOs (docs/fabric-migration.md).")
+    s.add_argument("--dir", action="append", default=[], help="the SSIS project folders (as for migrate-layers)")
+    s.add_argument("--sql", action="append", default=[], metavar="DIR",
+                   help="the database project: stored procedures, and CREATE TABLE for each table's columns and keys")
+    s.add_argument("--map", action="append", default=[], metavar="DATABASE=LAYER[/SCHEMA]", help="as for migrate-layers")
+    s.add_argument("--config", help="path to ssisbliss.toml (its [migration] section)")
+    s.add_argument("--out", required=True, metavar="DIR", help="the folder for the dbt project (new, or empty)")
+    s.add_argument("--name", default="estate", help="the dbt project's and profile's name (default: estate)")
+    s.add_argument("--force", action="store_true", help="write into --out even when it holds files (they are "
+                   "overwritten where the project has the same file)")
+    s.set_defaults(fn=cmd_migrate_dbt, env=None, server=None, folder=None, transform=None, dbt_adapter=None,
+                   gold=None)
 
     what = "check a migrated estate's Fabric tables against an answer key of what the old loads wrote"
     s = sub.add_parser("migrate-verify", help=what, description=what + ". Read-only. The answer key comes from running "

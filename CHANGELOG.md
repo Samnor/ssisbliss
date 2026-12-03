@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- `ssisbliss migrate-dbt`: writes a dbt project for dbt-fabric from an estate. Bronze and the archives become
+  sources. Each silver and gold table gets a model or snapshot, with its load translated to T-SQL:
+  - `INSERT ... SELECT`, with temp tables as CTEs
+  - `MERGE`, as an incremental model
+  - a hand-written SCD type 2, as a snapshot
+  - data flows, with SSIS expressions as T-SQL
+
+  Columns keep the old types, as Fabric has them, and a data flow's decimals are cut as SSIS cuts them. `FORMAT`
+  and rows from system views are rewritten. Tests come from NOT NULL columns and keys. A model that could not be
+  finished is a draft, with TODOs. On fabricsim, the mock estate's generated project gives the answer key's rows
+  in all 30 tables.
+- `migrate-layers` reads loads inside `IF ... BEGIN ... END` (a load that runs once, such as a date dimension).
+  Before, they were left out of the map.
+
 - `ssisbliss migrate-layers`: the first tool for migrating to Microsoft Fabric. It reads every SSIS project below
   `--dir` (or every deployed project with `--env`) and maps the estate's databases onto a medallion. Each database
   gets a role from what its packages do, not from its name: source, landing, copy, cleansing, dimensional, mart,
