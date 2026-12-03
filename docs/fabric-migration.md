@@ -10,6 +10,7 @@ medallion, says why, and lists what the mapping leads to. Read-only.
 ```bash
 ssisbliss migrate-layers --dir path/to/ssis              # every project folder below it (your files)
 ssisbliss migrate-layers --env prod                      # every project deployed to the catalog
+ssisbliss migrate-layers --dir path/to/ssis --sql path/to/database-project   # follow EXEC into stored procedures
 ssisbliss migrate-layers --dir path/to/ssis --tables     # also every table with the Fabric table it becomes
 ssisbliss migrate-layers --dir path/to/ssis --map GOLD_ARCHIVE=gold/history --map BRONZE_API=bronze/api
 ssisbliss migrate-layers --dir path/to/ssis --format mermaid   # the databases grouped by layer
@@ -28,9 +29,18 @@ Every write in every package is classified by its shape:
 | transform | joins, filters, expressions, lookups, derived columns, conditional splits, CTEs |
 | aggregate | `GROUP BY`, aggregate functions, the Aggregate component |
 | merge | `MERGE`, the Slowly Changing Dimension component |
-| log | literals, dates, variables and `COUNT(*)`: log rows, row counts, watermarks (`UPDATE ... SET x = GETDATE()`) |
+| log | literals, dates, variables and `COUNT(*)`: log rows, row counts, watermarks (`UPDATE ... SET x = GETDATE()`, `SET x = (SELECT MAX(..) FROM t)`) |
 
-A table written only with log rows is a control table. Log writes do not link layers.
+A table written only with log rows is a control table. Log writes do not link layers. A hand-written SCD type 2
+(an `UPDATE` joined to the source that closes the current row, and an `INSERT` into the same table) counts as
+SCD. Execute SQL tasks in event handlers (an OnError handler writing an error log) count too. A temp table carries
+what filled it to the statement that reads it, so `SELECT ... INTO #t` followed by `INSERT ... FROM #t` still links
+the two databases.
+
+Many estates load through stored procedures: the package only runs `EXEC dbo.usp_Load`. Give the database project
+with `--sql` (an SSDT project, or scripted databases: a folder per database, or `.sql` files with `USE`) and each
+`EXEC` is followed into the procedure's body, five calls deep. Without it, each procedure is named under
+`not_followed`, and `note` asks for `--sql`.
 
 From the writes, each database gets a role:
 
@@ -67,7 +77,7 @@ Names, roles, layers and the adapter can all be set per estate in `ssisbliss.tom
 
 | Finding | What it means | Suggestion |
 |---|---|---|
-| `name_collision` | two databases' tables get one name in one Fabric item | when one is a copy of the other, keep the original; else `--map` a schema per database |
+| `name_collision` | two databases' tables get one name in one Fabric item (copies: one finding per pair of databases) | when one is a copy of the other, keep the original; else `--map` a schema per database |
 | `redundant_copy` | a package only copies between databases that become one layer | leave it out; readers of the copy read the original |
 | `needs_landing` | a silver or gold load reads a source system or archive, which stays on SQL Server | land it in bronze with a pipeline first (dbt reads only what is in Fabric); load an archive once |
 | `dbt_name_collision` | two silver or gold tables would be dbt models with one name | name models by layer and keep the table name with `alias` |
@@ -86,6 +96,19 @@ packages) with packages that move data the way real estates do. It is built twic
 with names that do not give the roles away (`LAND`, `STG`, `ODS`, `DWH`, `DWH_FORSALJNING`, `UT`, `ETL`, `KVALITET`,
 and tables `Kund`, `Order`, `Korning`). Both give the same roles and layers (`tests/test_layers.py`).
 
+`climb/mockestate.py` is a fuller mock estate: twelve databases and 34 packages written the way an estate's own
+repository is, with `.dtsx` files, a database project (`sql/<DB>/Tables`, `sql/<DB>/Procedures`), seed data with the
+edge cases migrations break on (trailing spaces, case-only duplicates, `åäö`, `NULL` against empty, unknown members,
+`datetime2(7)`, `decimal(38,10)`), a flat file, and `spec.json` with all of it as data. Its loads use stored
+procedures, a watermark, a hand-written SCD type 2, a `MERGE`, temp tables, master packages, OnError handlers,
+Script and Execute Process tasks, and SQL built at run time. It is also built twice, under names that say nothing,
+and both give the designed roles (`tests/test_mockestate.py`):
+
+```bash
+python climb/mockestate.py /tmp/estate            # or --renamed
+ssisbliss migrate-layers --dir /tmp/estate/mock/ssis --sql /tmp/estate/mock/sql
+```
+
 ## What we are learning
 
 The aim is a set of capabilities that make the translation and verification of a future migration faster.
@@ -98,6 +121,7 @@ Each entry records what a step taught us and what it means for the next one.
 | Name collisions in the target | schema decisions are made before tables are created in Fabric | built |
 | Layer skips and backwards reads | the medallion exceptions are known and decided up front, not found in testing | built |
 | Control tables apart from data | the meta store and pipeline parameters are designed from the estate | built |
+| Loads in stored procedures, event handlers and temp tables | estates that load through procedures are mapped from the code that runs, not only from the package | built: `--sql` follows `EXEC` into the database project |
 | Archive versus source system | a database written by no package looks the same either way in the files | open: needs the server (`is_read_only`) |
 | A dbt plan per table (source, model, snapshot, materialization) | the dbt project's skeleton and its materializations are decided from the loads, not table by table | built: SCD becomes a snapshot, MERGE and watermarks incremental, copies views |
 | Estate settings in one reviewed file | another team, or another agent, tailors the tool without changing code; the decisions are recorded | built: `[migration]` in ssisbliss.toml, written by `--format toml` |
@@ -132,9 +156,28 @@ Learned so far:
   It also found long local paths repeated in the output. A fresh agent on the guide is a cheap test of whether
   someone else can tailor the tool. Run it again after every change to the guide.
 
+- **2026-12-03.** A mock estate written like a real repository found five gaps that the first synthetic estate,
+  built to test the rules, did not:
+  - a watermark moved forward with `SET x = (SELECT MAX(..))` looked like a transformation, so the control
+    database was taken for silver
+  - Execute SQL tasks in event handlers were not read, so an error-log database was missing altogether
+  - loads in stored procedures were invisible: the package only says `EXEC`. Following them needs the database
+    project, which most estates have next to the packages (`--sql`)
+  - `SELECT ... INTO #t` then `INSERT ... FROM #t` lost the link between the two databases
+  - a staging database that copies landing table by table gave one collision finding per table, which buried
+    the other findings
+
+  The lesson: write the mock estate the way estates are written, not the way the rules are. Each of these is a
+  case in `tests/test_mockestate.py`.
+
 Next, and still without Fabric:
 
-- Run it on the AWS lab's deployed estate (`--env`) and on the field packages in `private/`.
+- Build the mock estate in the lab and run its packages as the answer key: `lab/tools/build-mock.ps1` reads
+  `spec.json`, creates the databases, procedures and seed data, and builds and runs the packages with the SSIS
+  object model.
+- Simulate the Fabric targets without Fabric: a Warehouse as SQL Server with a `Latin1_General_100_BIN2_UTF8`
+  collation and dbt-sqlserver, a Lakehouse as Spark with Delta (or DuckDB). The seed data's edge cases show where
+  results differ (case, trailing spaces, precision).
 - A dbt scaffold from the mapping: `sources.yml` for bronze, model and snapshot files with the packages' SQL
   translated (T-SQL for dbt-fabric, Spark SQL for dbt-fabricspark), and tests from what SSIS enforces (lookups
   become relationships tests, MERGE keys unique tests).

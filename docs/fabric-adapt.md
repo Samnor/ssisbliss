@@ -28,6 +28,12 @@ uv run ssisbliss migrate-layers --help
 
 The tests build a synthetic estate (`climb/estatecases.py`) with eleven databases. They check that the roles come
 from what the packages do, also under names that say nothing. Read that file to see the patterns the tool knows.
+`climb/mockestate.py` is a fuller mock estate laid out like a real repository (packages, a database project, seed
+data); `tests/test_mockestate.py` runs on it. Build it to try every step below before running on your own estate:
+
+```bash
+uv run python climb/mockestate.py /tmp/estate     # then --dir /tmp/estate/mock/ssis --sql /tmp/estate/mock/sql
+```
 
 ## 2. Read the estate
 
@@ -36,6 +42,16 @@ Use the SSIS repository as it is. Nothing needs to be added to it:
 ```bash
 uv run ssisbliss migrate-layers --dir /path/to/ssis-repo          # every project folder below it
 ```
+
+When packages load through stored procedures (`EXEC dbo.usp_Load_X`), give the database project as well, so the
+tool follows each `EXEC` into its body. An SSDT project works as it is (a folder per database), and so do
+scripted databases where each file starts with `USE`:
+
+```bash
+uv run ssisbliss migrate-layers --dir /path/to/ssis-repo --sql /path/to/database-project
+```
+
+Without `--sql`, each procedure a package runs is listed under `not_followed`, and `note` asks for it.
 
 Or read the deployed projects. This is better when connection databases come from parameters bound to SSIS
 environments, because the catalog has the real values:

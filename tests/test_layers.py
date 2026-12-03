@@ -62,7 +62,7 @@ def test_the_checks_name_what_the_mapping_leads_to(capsys, tmp_path):
     assert sorted(f["package"] for f in kinds(doc, "redundant_copy")) == [
         "BRONZE/Import_Customer.dtsx", "BRONZE/Import_Price.dtsx", "BRONZE/Import_SalesOrder.dtsx"]
     collisions = kinds(doc, "name_collision")
-    assert {f["target"] for f in collisions} == {"lh_bronze.dbo.customer", "lh_bronze.dbo.salesorder"}
+    assert [f["targets"] for f in collisions] == [["lh_bronze.dbo.customer", "lh_bronze.dbo.salesorder"]]
     assert all("copy of the other" in f["message"] for f in collisions)
     assert [(f["package"], f["tables"]) for f in kinds(doc, "layer_skip")] == [
         ("GOLD/Dim_Product.dtsx", ["bronze.dbo.product"])]

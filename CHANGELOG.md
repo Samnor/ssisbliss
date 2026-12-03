@@ -25,6 +25,12 @@
   agent that clones the repository to tailor the migration to its own estate. A role decided only by a name is
   written commented out, so it stays `unsure` until someone confirms it. A database that no package loads, put in
   a layer (an archive into gold), gets the finding `one_time_load` and is read by dbt as a source.
+- `migrate-layers --sql DIR` follows `EXEC` in Execute SQL tasks into the stored procedures of a database project
+  (an SSDT project, or scripted databases), so loads written as procedures count. Execute SQL tasks in event
+  handlers count too, a temp table carries its inputs to the statements that read it, a hand-written SCD type 2
+  is recognized, and a watermark moved forward with `SELECT MAX(..)` is a log write. Copy collisions between two
+  databases are one finding, not one per table, and copies that are dropped need no dbt model. A mock estate
+  (`climb/mockestate.py`: 12 databases, 34 packages, a database project and seed data) checks all of it.
 - `ssisbliss deps PACKAGE`: how packages connect, from one. The packages it depends on and that depend on
   it (Execute Package calls, tables one writes and another reads in Execute SQL tasks and data flows),
   followed link by link through the project, from your files or the deployed project (`--env`). JSON with

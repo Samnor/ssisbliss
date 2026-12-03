@@ -139,6 +139,9 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--dir", action="append", default=[], help="a folder with SSIS project folders, or one project "
                    "folder; repeatable")
     target(s, project=False, required=False)
+    s.add_argument("--sql", action="append", default=[], metavar="DIR",
+                   help="a database project (SSDT or scripted): a folder per database, or .sql files with USE; its "
+                        "stored procedures are followed where packages EXEC them (repeatable)")
     s.add_argument("--map", action="append", default=[], metavar="DATABASE=LAYER[/SCHEMA]",
                    help="put a database in a layer yourself: bronze, silver, gold, meta, serving, source or archive, "
                         "optionally with the schema its tables get (repeatable; over [migration.map] in ssisbliss.toml)")

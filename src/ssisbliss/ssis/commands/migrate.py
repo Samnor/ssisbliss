@@ -93,7 +93,15 @@ def cmd_migrate_layers(a) -> Reply:
     from .. import layers
     settings = settings_from(a)
     packages, source = read_estate(a)
-    doc = layers.layer_map(packages, settings, with_tables=a.tables)
+    procedures = None
+    if a.sql:
+        procedures = {}
+        for d in a.sql:
+            if not Path(d).is_dir():
+                raise ValueError(f"--sql {d}: not a folder (give the database project's folder, with a folder per "
+                                 f"database or USE statements in the files)")
+            procedures |= layers.read_procedures(Path(d))
+    doc = layers.layer_map(packages, settings, with_tables=a.tables, procedures=procedures)
     if a.format == "mermaid":
         return Reply(None, text=doc["mermaid"])
     if a.format == "toml":
@@ -110,6 +118,9 @@ def cmd_migrate_layers(a) -> Reply:
     if any(d.get("unsure") for d in doc["databases"]):
         notes.append("an archive is told from a source system by its name only: check on the server that it is "
                      "read-only")
+    if not a.sql and any("--sql" in t for f in doc["findings"] if f["kind"] == "not_followed" for t in f["tasks"]):
+        notes.append("packages run stored procedures: give --sql with the database project (a folder per database, "
+                     "or scripts with USE) so their loads are followed")
     if not (a.env or a.server) and any(f["kind"] in ("unknown_database", "not_followed") for f in doc["findings"]):
         notes.append("some databases are values the catalog sets: read the deployed projects with --env for them")
     if settings.source == "defaults":

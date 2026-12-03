@@ -76,6 +76,7 @@ class PackageFacts:
     exports: set[str] = field(default_factory=set)          # tables written out to files
     scripted: list[str] = field(default_factory=list)       # Script tasks, Execute Process tasks, script components
     unknown: list[str] = field(default_factory=list)        # SQL built at run time, or a table from a variable
+    procedures: list[str] = field(default_factory=list)     # stored procedures followed into
     tsql_writes: int = 0                                     # data writes done by Execute SQL (T-SQL)
     flow_writes: int = 0                                     # data writes done by data flows
 
@@ -118,33 +119,85 @@ def statement_shape(tree) -> str | None:
         return "transform" if shape == "copy" and (tree.args.get("with_") or tree.args.get("with")) else shape
     if isinstance(tree, exp.Update):
         values = [e.expression for e in tree.expressions if isinstance(e, exp.EQ)]
-        if not (tree.args.get("from_") or tree.args.get("from")) and not tree.args.get("joins") and \
-                not any(v.find(exp.Column) for v in values):
-            return "log"             # SET x = GETDATE(), a literal or a variable: a watermark or status
+        joined = tree.args.get("from_") or tree.args.get("from") or tree.args.get("joins")
+        if not joined and not any(c for v in values for c in v.find_all(exp.Column) if not c.find_ancestor(exp.AggFunc)):
+            return "log"             # SET x = GETDATE(), a literal, a variable or (SELECT MAX(..)): a watermark
         return "transform"
     if isinstance(tree, exp.Select) and tree.args.get("into"):
         return _projection_shape(tree)
     return None
 
 
-def _sql_writes(sql: str) -> list[tuple[frozenset[str], frozenset[str], str]]:
-    """(reads, writes, shape) per statement. When the text does not parse, one entry for all of it, shaped
-    as a transformation (the safe guess: it is not dropped as a copy)."""
+def _scd2_tables(trees) -> set[str]:
+    """Tables a hand-written SCD type 2 load keeps history in: in the same SQL, an UPDATE joined to the source that
+    sets only variables, dates and literals (closing the current row), and an INSERT into the same table."""
+    from sqlglot import exp
+    closed, inserted = set(), set()
+    for tree in trees:
+        if isinstance(tree, exp.Update) and (tree.args.get("from_") or tree.args.get("from") or tree.args.get("joins")):
+            values = [e.expression for e in tree.expressions if isinstance(e, exp.EQ)]
+            if values and not any(v.find(exp.Column) for v in values):
+                closed |= sql_tables(tree.sql(dialect="tsql"))[1]
+        elif isinstance(tree, exp.Insert):
+            inserted |= sql_tables(tree.sql(dialect="tsql"))[1]
+    return closed & inserted
+
+
+_TEMP = re.compile(r"#\w+")
+_EXEC = re.compile(r"\bEXEC(?:UTE)?\s+(?:@\w+\s*=\s*)?(\[?[A-Za-z_][\w\]\[]*\]?(?:\s*\.\s*\[?[\w]+\]?){0,2})", re.I)
+
+
+def _parse(sql: str) -> list:
+    """The statements of a T-SQL text, parsed. When the whole text does not parse, each piece between
+    semicolons is parsed on its own and the pieces that still do not parse are left out (returned as text)."""
+    import logging
+    import sqlglot
+    logging.getLogger("sqlglot").setLevel(logging.ERROR)     # "falling back to a Command" is not news here
+    text = re.sub(r"(?im)^\s*GO\s*$", ";", sql)
     try:
-        import sqlglot
-        trees = [t for t in sqlglot.parse(re.sub(r"(?im)^\s*GO\s*$", ";", sql), dialect="tsql") if t is not None]
-    except Exception:   # noqa: BLE001 - any parser failure falls back to the whole text
-        r, w, _ = sql_tables(sql)
-        return [(r, w, "transform")] if w else []
+        return [t for t in sqlglot.parse(text, dialect="tsql") if t is not None]
+    except Exception:   # noqa: BLE001 - parse what can be parsed
+        out = []
+        for piece in text.split(";"):
+            piece = re.sub(r"(?i)^\s*(BEGIN|END)\b|\b(BEGIN|END)\s*$", "", piece.strip()).strip()
+            if not piece:
+                continue
+            try:
+                out += [t for t in sqlglot.parse(piece, dialect="tsql") if t is not None]
+            except Exception:   # noqa: BLE001
+                out.append(piece)
+        return out
+
+
+def _sql_statements(sql: str) -> list[tuple[frozenset[str], frozenset[str], str | None]]:
+    """(reads, writes, shape) per statement, reads also for statements that write nothing. A temp table carries
+    what was read to fill it to the statements that read it. A hand-written SCD type 2 is shaped scd."""
+    trees = _parse(sql)
+    scd = _scd2_tables([t for t in trees if not isinstance(t, str)])
+    temps: dict[str, frozenset[str]] = {}
     out = []
     for tree in trees:
-        shape = statement_shape(tree)
-        if shape is None:
+        if isinstance(tree, str):            # did not parse: tables by pattern, shaped as a transformation
+            r, w, _ = sql_tables(tree)
+            out.append((r, w, "transform" if w else None))
             continue
-        r, w, _ = sql_tables(tree.sql(dialect="tsql"))
-        if w:
-            out.append((r, w, shape))
+        text = tree.sql(dialect="tsql")
+        shape = statement_shape(tree)
+        r, w, _ = sql_tables(text)
+        r = r | frozenset(x for t in _TEMP.findall(text) for x in temps.get(t.lower(), ()))
+        filled = [t.lower() for t in _TEMP.findall(text) if re.search(rf"\b(INTO|INSERT\s+INTO)\s+{re.escape(t)}\b",
+                                                                       text, re.I)]
+        for t in filled:
+            temps[t] = temps.get(t, frozenset()) | r
+        if scd & w:
+            shape = "scd"
+        out.append((r, w, shape))
     return out
+
+
+def _sql_writes(sql: str) -> list[tuple[frozenset[str], frozenset[str], str]]:
+    """(reads, writes, shape) per statement that writes a table."""
+    return [(r, w, s) for r, w, s in _sql_statements(sql) if w and s]
 
 
 def _flow_shape(classes: list[str]) -> str:
@@ -158,32 +211,99 @@ def _flow_shape(classes: list[str]) -> str:
     return "transform"
 
 
-def package_facts(key: str, p: Package) -> PackageFacts:
-    """What one package writes, in what shape, from what; what it exports to files and what it runs as script."""
+_SYSTEM_SCHEMAS = ("sys", "information_schema")
+
+
+def _real(tables) -> set[str]:
+    """Without system views (sys.objects, INFORMATION_SCHEMA): they are not data a layer holds."""
+    return {t for t in tables if t.split(".")[-2] not in _SYSTEM_SCHEMAS}
+
+
+# --------------------------------------------------------------------------------- procedures --
+
+_CREATE_PROC = re.compile(r"\bCREATE\s+(?:OR\s+ALTER\s+)?PROC(?:EDURE)?\s+(\[?[\w]+\]?(?:\.\[?[\w]+\]?)?)(.*?)\bAS\b(.*)",
+                          re.I | re.S)
+
+
+def read_procedures(root) -> dict[str, tuple[str, str]]:
+    """Stored procedures in a database project: every .sql file below root with CREATE PROCEDURE. The database
+    is the file's USE statement, else the first folder below root (sql/<DB>/Procedures/x.sql, as SSDT projects
+    and scripted databases lay them out). Returns db.schema.name (lower case) -> (db, body)."""
+    from pathlib import Path
+    root = Path(root)
+    out = {}
+    for f in sorted(root.rglob("*.sql")):
+        text = f.read_text(encoding="utf-8-sig", errors="replace")
+        m = _CREATE_PROC.search(text)
+        if not m:
+            continue
+        use = re.search(r"\bUSE\s+\[?(\w+)\]?", text[:m.start()], re.I)
+        parts = f.relative_to(root).parts
+        db = (use.group(1) if use else parts[0] if len(parts) > 1 else "").lower()
+        name = [p.strip("[]").lower() for p in m.group(1).split(".")]
+        name = (["dbo"] if len(name) == 1 else []) + name
+        out[f"{db or UNKNOWN_DB}.{'.'.join(name)}"] = (db or UNKNOWN_DB, m.group(3))
+    return out
+
+
+def _exec_calls(sql: str, db: str | None) -> list[str]:
+    """The procedures an SQL text runs, as db.schema.name (lower case): EXEC name, EXEC db.schema.name."""
+    out = []
+    for m in _EXEC.finditer(sql):
+        parts = [p.strip(" []").lower() for p in m.group(1).split(".")]
+        if parts[-1].startswith(("sp_", "xp_")) or parts[0] in ("(", ""):
+            continue                                   # system procedures, EXEC('dynamic SQL')
+        if len(parts) == 1:
+            parts = ["dbo", *parts]
+        if len(parts) == 2:
+            parts = [(db or UNKNOWN_DB).lower(), *parts]
+        out.append(".".join(parts))
+    return out
+
+
+def package_facts(key: str, p: Package, procedures: dict[str, tuple[str, str]] | None = None) -> PackageFacts:
+    """What one package writes, in what shape, from what; what it exports to files and what it runs as script.
+    Execute SQL tasks in event handlers count too (an OnError handler writing an error log). EXEC of a stored
+    procedure is followed into its body when `procedures` has it (read_procedures)."""
     f = PackageFacts(key)
+    procedures = procedures or {}
     for t in p.every_task:
         if t.kind in ("script", "process") and not t.disabled:
             f.scripted.append(f"{t.name} ({'Script task' if t.kind == 'script' else 'Execute Process task'})")
     feeding = tuple(f.scripted)
-    for t in p.walk():
+
+    def sql(text: str, db: str | None, where: str, depth: int = 0) -> None:
+        for reads, writes, shape in _sql_statements(text):
+            inputs = frozenset(_real(qualified(x, db) for x in reads))
+            f.reads |= inputs
+            if not (writes and shape):
+                continue
+            for w in _real(qualified(x, db) for x in writes):
+                f.writes.append(Write(key, w, shape, inputs, feeding if not inputs else ()))
+                if shape != "log":
+                    f.tsql_writes += 1
+        for call in _exec_calls(text, db):
+            found = procedures.get(call)
+            if found and depth < 5:
+                f.procedures.append(call)
+                sql(found[1], found[0], f"{where} -> {call}", depth + 1)
+            elif not found:
+                f.unknown.append(f"{where} (runs the procedure {call}, whose body was not given: --sql with the "
+                                 f"database project)")
+
+    for t in p.every_task:
         if t.kind != "sql" or t.sql_data is None or t.disabled:
             continue
         if t.sql_source != "DirectInput" or t.expressions.get("SqlStatementSource"):
             f.unknown.append(f"{t.name} (SQL built at run time)")
             continue
-        db = t.connection.database if t.connection else None
-        for reads, writes, shape in _sql_writes(t.sql or ""):
-            inputs = frozenset(qualified(x, db) for x in reads)
-            f.reads |= inputs
-            for w in writes:
-                f.writes.append(Write(key, qualified(w, db), shape, inputs, feeding if not inputs else ()))
-                if shape != "log":
-                    f.tsql_writes += 1
+        sql(t.sql or "", t.connection.database if t.connection else None, t.name)
     for t in p.every_task:
         if not t.components or t.disabled:
             continue
         classes = [c.cls.lower() for c in t.components]
         reads, writes, unknown, _, _ = _dataflow_tables(t.components)
+        reads, writes = _real(reads), _real(writes)
         f.unknown += [f"{t.name}: {u}" for u in unknown]
         f.reads |= reads
         files_in = [c.name for c in t.components if any(s in c.cls.lower() for s in _FILE_SOURCES)]
@@ -362,10 +482,12 @@ def _mart_check(dbs: dict[str, Database]) -> None:
             d.evidence.append("loaded from the dimensional layer: a data mart")
 
 
-def layer_map(packages: dict[str, Package], settings: Settings | None = None, with_tables: bool = False) -> dict:
-    """The mapping, its checks and the database graph. packages: key -> parsed package (keys as deps.Facts.key)."""
+def layer_map(packages: dict[str, Package], settings: Settings | None = None, with_tables: bool = False,
+              procedures: dict[str, tuple[str, str]] | None = None) -> dict:
+    """The mapping, its checks and the database graph. packages: key -> parsed package (keys as deps.Facts.key);
+    procedures: stored procedures to follow EXEC into (read_procedures)."""
     settings = settings or Settings()
-    facts = {k: package_facts(k, p) for k, p in packages.items()}
+    facts = {k: package_facts(k, p, procedures) for k, p in packages.items()}
     writes = [w for f in facts.values() for w in f.writes]
 
     # tables written only with log rows are control tables
@@ -447,6 +569,9 @@ def layer_map(packages: dict[str, Package], settings: Settings | None = None, wi
 
     findings = _checks(dbs, facts, writes, control, items, settings, models)
     doc = _document(dbs, facts, findings, items, settings, control)
+    if procedures is not None:
+        followed = sorted({x for f in facts.values() for x in f.procedures})
+        doc["procedures"] = {"read": len(procedures), "followed": followed}
     if with_tables:
         rows = []
         for d in sorted(dbs.values(), key=lambda x: (_rank(x.layer), x.name)):
@@ -534,22 +659,32 @@ def _checks(dbs: dict[str, Database], facts: dict[str, PackageFacts], writes: li
             tgt = target_of(t, dbs, items)
             if tgt:
                 targets.setdefault(tgt.lower(), set()).add(t)
+    copies: dict[tuple[str, ...], list[tuple[str, list[str]]]] = {}    # one finding per pair of databases
     for tgt, sources in sorted(targets.items()):
         if len(sources) < 2:
             continue
-        redundant_pair = any(s in copied_from and copied_from[s] & sources for s in sources)
+        if any(s in copied_from and copied_from[s] & sources for s in sources):
+            copies.setdefault(tuple(sorted({_db(s) for s in sources})), []).append((tgt, sorted(sources)))
+            continue
         first = _db(sorted(sources)[0])
-        out.append({"kind": "name_collision", "target": tgt, "tables": sorted(sources),
-                    "message": f"{' and '.join(sorted(sources))} would both become {tgt}"
-                               + (": one is a copy of the other, so one table is enough" if redundant_pair else ""),
-                    "suggestion": "keep the original and drop the copy" if redundant_pair else
-                    f"give each database a schema of its own: --map {first}={dbs[first].layer}/{first}"})
+        out.append({"kind": "name_collision", "targets": [tgt], "tables": sorted(sources),
+                    "message": f"{' and '.join(sorted(sources))} would both become {tgt}",
+                    "suggestion": f"give each database a schema of its own: --map {first}={dbs[first].layer}/{first}"})
+    for pair, hits in sorted(copies.items()):
+        names_ = sorted(t.rsplit(".", 1)[-1] for t, _ in hits)
+        out.append({"kind": "name_collision", "targets": [t for t, _ in hits],
+                    "tables": sorted(x for _, s in hits for x in s),
+                    "message": f"{len(hits)} tables of {' and '.join(pair)} would get one name each in "
+                               f"{hits[0][0].split('.')[0]} ({', '.join(names_)}): one is a copy of the other, so "
+                               f"one table is enough",
+                    "suggestion": "keep the originals and drop the copies (see redundant_copy)"})
 
     # dbt model names are unique in a project, whatever their schema
     if dbt:
         names: dict[str, list[str]] = {}
         for t, m in models.items():
-            names.setdefault(m["name"].lower(), []).append(t)
+            if t not in copied_from:          # a copy that is dropped needs no model
+                names.setdefault(m["name"].lower(), []).append(t)
         for name, tables in sorted(names.items()):
             if len(tables) > 1:
                 out.append({"kind": "dbt_name_collision", "name": name, "tables": sorted(tables),
