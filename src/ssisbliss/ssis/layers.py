@@ -266,6 +266,8 @@ def _sql_statements(sql: str) -> list[tuple[frozenset[str], frozenset[str], str 
         if scd & w:
             shape = "scd"
         out.append((r, w, shape))
+    for _, select in _CURSOR.findall(sql):   # what a cursor reads is read, whatever its rows go to
+        out.append((sql_tables(select)[0], frozenset(), None))
     return out
 
 
@@ -366,10 +368,12 @@ def package_facts(key: str, p: Package, procedures: dict[str, tuple[str, str]] |
             f.scripted.append(f"{t.name} ({'Script task' if t.kind == 'script' else 'Execute Process task'})")
     feeding = tuple(f.scripted)
 
-    def sql(text: str, db: str | None, where: str, depth: int = 0) -> None:
+    def sql(text: str, db: str | None, where: str, depth: int = 0) -> frozenset[str]:
+        read = frozenset()
         for reads, writes, shape in _sql_statements(text):
             inputs = frozenset(_real(qualified(x, db) for x in reads))
             f.reads |= inputs
+            read |= inputs
             if not (writes and shape):
                 continue
             for w in _real(qualified(x, db) for x in writes):
@@ -380,10 +384,11 @@ def package_facts(key: str, p: Package, procedures: dict[str, tuple[str, str]] |
             found = procedures.get(call)
             if found and depth < 5:
                 f.procedures.append(call)
-                sql(found[1], found[0], f"{where} -> {call}", depth + 1)
+                read |= sql(found[1], found[0], f"{where} -> {call}", depth + 1)
             elif not found:
                 f.unknown.append(f"{where} (runs the procedure {call}, whose body was not given: --sql with the "
                                  f"database project)")
+        return read
 
     for t in p.every_task:
         if t.kind != "sql" or t.sql_data is None or t.disabled:
@@ -398,6 +403,13 @@ def package_facts(key: str, p: Package, procedures: dict[str, tuple[str, str]] |
         classes = [c.cls.lower() for c in t.components]
         reads, writes, unknown, _, _ = _dataflow_tables(t.components)
         reads, writes = _real(reads), _real(writes)
+        for c in t.components:                 # a source that runs a procedure (EXEC p ?, ? WITH RESULT SETS ...)
+            command = c.properties.get("SqlCommand", "").strip()
+            db = c.connection.database if c.connection else None
+            if "destination" in c.cls.lower() or not command or not _exec_calls(command, db):
+                continue
+            reads |= sql(command, db, f"{t.name}: {c.name}")
+            unknown = [u for u in unknown if not u.startswith(f"{c.name} (SQL did not parse")]
         f.unknown += [f"{t.name}: {u}" for u in unknown]
         f.reads |= reads
         files_in = [c.name for c in t.components if any(s in c.cls.lower() for s in _FILE_SOURCES)]

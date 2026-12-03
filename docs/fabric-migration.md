@@ -437,6 +437,25 @@ the same rows as the answer key in all 36 tables on fabricsim. Learned:
   - **A batch id from `SCOPE_IDENTITY()` is a run id.** `migrate-answer` finds it as a volatile column, and the
     model takes it as `{{ var('batch_id', 0) }}`.
 
+**2026-12-03, an estate someone else wrote.** `scripts/fetch-wwi.sh` fetches Microsoft's Wide World Importers
+sample: one daily ETL package, the source and warehouse database projects, and both databases. It is the first
+estate that ssisbliss was not built against. Learned:
+  - **The source was invisible.** Every extract data flow reads the source with `EXEC Integration.GetXUpdates
+    ?, ? WITH RESULT SETS (...)`, and ssisbliss only followed `EXEC` in Execute SQL tasks. So the source
+    database was missing from the estate, and its 13 flows were "not followed". A data flow source that runs a
+    procedure is now followed into the body. WideWorldImporters becomes a source with 36 tables to land.
+  - **History hides in cursors and temporal tables.** The source procedures find changes with a cursor over the
+    `_Archive` history tables and read each row `FOR SYSTEM_TIME AS OF` its time. What a cursor reads was not
+    counted. Without it, the 12 history tables would not have been landed. A Warehouse has neither temporal
+    tables nor `FOR SYSTEM_TIME` (the FROM syntax for Fabric has no such clause), and `migrate-check` now says so.
+    The history has to be landed as tables, and a dbt snapshot keeps it from there on.
+  - **A bug the mock could not show.** `INSERT #c ... FROM Application.Cities AS c` wrote to `Cities`: the
+    temp table `#c` was resolved as the alias `c`. Our own mock names temp tables and aliases differently.
+  - **One database, several layers.** WideWorldImportersDW holds staging tables, the control tables `ETL Cutoff`
+    and `Lineage`, and the dimensions and facts, each in its own schema. A role per database puts all of it in
+    gold, and 27 of 28 models are drafts. This is the next thing to learn: map by schema, not only by database.
+
 Next, and still without Fabric:
+- A mapping by schema, for a database that holds several layers (Wide World Importers' DW).
 - Spark SQL for dbt-fabricspark, where silver and gold are Lakehouses.
 - `MERGE` with `OUTPUT` into an audit table, and procedures that call other procedures.

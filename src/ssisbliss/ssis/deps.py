@@ -101,7 +101,8 @@ def sql_tables(sql: str) -> tuple[frozenset[str], frozenset[str], bool]:
         def target(node):
             node = node.this if isinstance(node, exp.Schema) else node
             if isinstance(node, exp.Table):
-                real = aliases.get(node.name.lower()) if not node.args.get("db") else None
+                temp = isinstance(node.this, exp.Identifier) and node.this.args.get("temporary")
+                real = aliases.get(node.name.lower()) if not node.args.get("db") and not temp else None
                 targets.add(id(real if real is not None else node))
                 if real is not None:
                     skip.add(id(node))     # the alias itself is not a table

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `ssisbliss migrate-layers` follows a data flow source that runs a stored procedure (`EXEC p ?, ? WITH RESULT
+  SETS (...)`) into the procedure's body, and counts what a cursor's SELECT reads as read. A temp table that shares a
+  name with an alias (`#c` and `... AS c`) is no longer taken for the aliased table.
+- `ssisbliss migrate-check` finds temporal tables (`SYSTEM_VERSIONING = ON`, `PERIOD FOR SYSTEM_TIME`) and
+  `FOR SYSTEM_TIME` queries: a Fabric Warehouse has neither.
 - `ssisbliss migrate-dbt` translates hand-written procedures: table and query hints are left out; a recursive
   CTE is unrolled to its `MAXRECURSION` depth; temp tables built with `CREATE`, `INSERT` and `UPDATE` become CTEs,
   as does an `UPDATE` after the load; a cursor with a running sum becomes `SUM() OVER`; `FOR XML PATH` lists

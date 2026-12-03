@@ -27,6 +27,7 @@ QUERY_HINTS = f"{_LEARN}/sql/t-sql/queries/hints-transact-sql-query?view=fabric"
 FROM = f"{_LEARN}/sql/t-sql/queries/from-transact-sql"
 CTAS = f"{_LEARN}/sql/t-sql/statements/create-table-as-select-azure-sql-data-warehouse"
 INSERT = f"{_LEARN}/sql/t-sql/statements/insert-transact-sql"
+TEMPORAL = f"{_LEARN}/sql/relational-databases/tables/temporal-tables"
 
 
 def _fn(slug: str) -> str:
@@ -66,6 +67,13 @@ _TEXT_RULES = [
     ("INSERT ... EXEC", r"\bINSERT\s+(?:INTO\s+)?[\w.\[\]#]+(?:\s*\([^()]*\))?\s+EXEC(?:UTE)?\b",
      "SELECT what the procedure returns, or let it insert", INSERT),
     ("FOR XML", r"\bFOR\s+XML\b", "STRING_AGG, or build the XML outside the Warehouse", SURFACE),
+    # FROM's syntax for Fabric Data Warehouse has no FOR SYSTEM_TIME, and the temporal tables page's "Applies to"
+    # names SQL database in Fabric, not Warehouse
+    ("FOR SYSTEM_TIME", r"\bFOR\s+SYSTEM_TIME\s+(?:AS\s+OF|FROM|BETWEEN|CONTAINED\s+IN|ALL)\b",
+     "a history table the load keeps (a dbt snapshot), or time travel: OPTION (FOR TIMESTAMP AS OF ...) for up to "
+     "the retention period", FROM),
+    ("temporal table", r"\bPERIOD\s+FOR\s+SYSTEM_TIME\b|\bSYSTEM_VERSIONING\s*=\s*ON\b",
+     "a dbt snapshot keeps the history; land the history table as it is", TEMPORAL),
 ]
 _TEXT = [(n, re.compile(p, re.I), d, s) for n, p, d, s in _TEXT_RULES]
 

@@ -251,3 +251,76 @@ def test_dbt_model_names_are_unique_across_schemas(capsys, tmp_path):
     (f,) = kinds(doc, "dbt_name_collision")
     assert f["tables"] == ["clean.dbo.customer", "core.dbo.customer"] and "alias" in f["suggestion"]
     assert not kinds(doc, "name_collision")          # different Fabric items: wh_silver and wh_gold
+
+
+SOURCE_PROC = """CREATE PROCEDURE Integration.GetCityUpdates @LastCutoff datetime2(7), @NewCutoff datetime2(7)
+AS
+BEGIN
+    CREATE TABLE #c (Id int, Name nvarchar(50));
+    DECLARE @id int;
+    DECLARE changes CURSOR FAST_FORWARD READ_ONLY FOR
+    SELECT c.CityID FROM [Application].Cities_Archive AS c WHERE c.ValidFrom > @LastCutoff ORDER BY c.CityID;
+    OPEN changes;
+    FETCH NEXT FROM changes INTO @id;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        INSERT #c (Id, Name) SELECT c.CityID, c.CityName FROM [Application].Cities FOR SYSTEM_TIME AS OF @NewCutoff AS c
+        WHERE c.CityID = @id;
+        FETCH NEXT FROM changes INTO @id;
+    END;
+    SELECT Id, Name FROM #c;
+END;
+"""
+
+
+def _exec_source_package() -> bytes:
+    """A data flow whose OLE DB source runs a procedure (SQL command, as Wide World Importers' daily ETL does)."""
+    from xml.sax.saxutils import escape
+
+    def cm(name, db, n):
+        return (f'<DTS:ConnectionManager DTS:refId="Package.ConnectionManagers[{name}]" DTS:ObjectName="{name}" '
+                f'DTS:DTSID="{{00000000-0000-0000-0000-00000000000{n}}}" DTS:CreationName="OLEDB"><DTS:ObjectData>'
+                f'<DTS:ConnectionManager DTS:ConnectionString="Data Source=.;Initial Catalog={db};Provider=SQLNCLI11.1;'
+                f'Integrated Security=SSPI;" /></DTS:ObjectData></DTS:ConnectionManager>')
+
+    def comp(cls, name, conn, props):
+        p = "".join(f'<property name="{k}">{escape(v)}</property>' for k, v in props.items())
+        return (f'<component refId="Package\\Extract\\{name}" componentClassID="{cls}" name="{name}"><properties>{p}'
+                f'</properties><connections><connection refId="Package\\Extract\\{name}.Connections[OleDbConnection]" '
+                f'name="OleDbConnection" connectionManagerID="Package.ConnectionManagers[{conn}]" '
+                f'connectionManagerRefId="Package.ConnectionManagers[{conn}]" /></connections></component>')
+    command = "EXEC Integration.GetCityUpdates ?, ?\nWITH RESULT SETS\n(\n    (\n        [WWI City ID] int,\n" \
+              "        City nvarchar(50)\n    )\n);"
+    flow = ('<DTS:Executable DTS:refId="Package\\Extract" DTS:ExecutableType="Microsoft.Pipeline" '
+            'DTS:ObjectName="Extract"><DTS:ObjectData><pipeline version="1"><components>'
+            + comp("Microsoft.OLEDBSource", "Source", "Src", {"AccessMode": "2", "SqlCommand": command})
+            + comp("Microsoft.OLEDBDestination", "Staging", "Dw",
+                   {"AccessMode": "3", "OpenRowset": "[Integration].[City_Staging]"})
+            + '</components></pipeline></DTS:ObjectData></DTS:Executable>')
+    return (f'<?xml version="1.0"?><DTS:Executable xmlns:DTS="www.microsoft.com/SqlServer/Dts" DTS:refId="Package" '
+            f'DTS:ExecutableType="Microsoft.Package" DTS:ObjectName="DailyETL"><DTS:ConnectionManagers>'
+            f'{cm("Src", "WWI", 1)}{cm("Dw", "WWI_DW", 2)}</DTS:ConnectionManagers><DTS:Executables>{flow}'
+            f'</DTS:Executables></DTS:Executable>').encode()
+
+
+def test_a_data_flow_source_that_runs_a_procedure_is_followed(capsys, tmp_path):
+    (tmp_path / "ssis").mkdir()
+    (tmp_path / "ssis" / "DailyETL.dtsx").write_bytes(_exec_source_package())
+    procs = tmp_path / "sql" / "WWI" / "Integration"
+    procs.mkdir(parents=True)
+    (procs / "GetCityUpdates.sql").write_text(SOURCE_PROC)
+    code, doc = run(capsys, "migrate-layers", "--dir", str(tmp_path / "ssis"), "--tables")
+    assert code == 0 and kinds(doc, "not_followed")       # without the procedure's body: said, not guessed
+    code, doc = run(capsys, "migrate-layers", "--dir", str(tmp_path / "ssis"), "--sql", str(tmp_path / "sql"),
+                    "--tables")
+    assert code == 0 and not kinds(doc, "not_followed"), doc["findings"]
+    assert by_db(doc)["wwi"]["role"] == "source"
+    from ssisbliss.ssis.layers import package_facts, read_procedures
+    from ssisbliss.ssis.model import Package
+    facts = package_facts("DailyETL", Package.parse(_exec_source_package(), None), read_procedures(tmp_path / "sql"))
+    # the staging table is loaded from what the procedure reads: the table its cursor reads, and the table it
+    # reads as of a time; the temp table #c is not Application.Cities, though Cities' alias is c
+    assert [(w.table, w.inputs) for w in facts.writes] == [
+        ("wwi_dw.integration.city_staging", frozenset({"wwi.application.cities", "wwi.application.cities_archive"}))]
+    code, doc = run(capsys, "migrate-check", str(tmp_path / "sql"))
+    assert {"cursor", "FOR SYSTEM_TIME"} <= {r["rule"] for r in doc["rules"]}
