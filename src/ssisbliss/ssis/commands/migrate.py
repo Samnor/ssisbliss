@@ -432,3 +432,84 @@ def cmd_migrate_answer(a) -> Reply:
            if dated else {}),
         "hashed": hashed, "missing": missing, "not_mapped": unmapped,
         "executions": len(executions), **({"note": "; ".join(notes)} if notes else {}), "next": nxt})
+
+
+def _check_files(path: Path) -> tuple[list[tuple[Path, list[str], bool]], str]:
+    """(file, texts to check, persisted) for a dbt project (its compiled SQL when dbt compiled it, else its models
+    with jinja taken out), a folder of .sql files or one file; and what was read."""
+    from .. import warehouse
+    if path.is_file():
+        return [(path, [path.read_text(encoding="utf-8-sig", errors="replace")], False)], f"{path} (T-SQL)"
+    if (path / "dbt_project.yml").is_file():
+        compiled = sorted(f for f in (path / "target" / "compiled").rglob("*.sql")
+                          if f.is_file() and not any(p.endswith(".yml") for p in f.parts)) \
+            if (path / "target").is_dir() else []
+        if compiled:
+            return [(f, [f.read_text(encoding="utf-8")], True) for f in compiled], \
+                f"{path}: the SQL dbt compiled (target/compiled)"
+        files = sorted(f for d in ("models", "snapshots") for f in (path / d).rglob("*.sql"))
+        return [(f, warehouse.strip_jinja(f.read_text(encoding="utf-8")), True) for f in files], \
+            f"{path}: models and snapshots, jinja taken out (dbt compile gives the SQL dbt sends)"
+    files = sorted(f for f in path.rglob("*.sql")
+                   if f.is_file() and not any(p.startswith(".") for p in f.relative_to(path).parts))
+    return [(f, [f.read_text(encoding="utf-8-sig", errors="replace")], False) for f in files], f"{path} (T-SQL files)"
+
+
+def cmd_migrate_check(a) -> Reply:
+    """What a Fabric Warehouse would not run: in a dbt project's models, or in the old estate's SQL."""
+    from .. import warehouse
+    order = {"unsupported": 0, "preview": 1, "review": 2}
+    read, items = [], []
+    if not a.path and not a.dir:
+        raise ValueError("give a dbt project, a folder or file of .sql, or --dir with the SSIS projects")
+    for given in a.path:
+        path = Path(given)
+        if not path.exists():
+            raise ValueError(f"{given}: no such file or folder")
+        files, what = _check_files(path)
+        read.append(what)
+        for f, texts, persisted in files:
+            rel = f.relative_to(path) if path.is_dir() else f.name
+            items.append((f"{given.rstrip('/')}/{rel}" if path.is_dir() else str(f), texts, persisted))
+    if a.dir:
+        packages, source = read_estate(a)
+        read.append(f"{source}: the SQL of Execute SQL tasks and data flow sources")
+        for key in sorted(packages):
+            for t in packages[key].walk():
+                if t.disabled:
+                    continue
+                if t.kind == "sql" and t.sql:
+                    items.append((f"{key}: {t.name}", [t.sql], False))
+                for c in t.components or []:
+                    command = (c.prop("SqlCommand") or "").strip()
+                    if command:
+                        items.append((f"{key}: {t.name}: {c.name}", [command], False))
+    per_file, rules = [], {}
+    for label, texts, persisted in items:
+        found = warehouse._unique([x for t in texts for x in warehouse.check(t, persisted=persisted)])
+        if a.status:
+            found = [x for x in found if x["status"] in a.status]
+        if not found:
+            continue
+        per_file.append({"file": label, "findings": [{k: x[k] for k in ("status", "rule", "what")} for x in found]})
+        for x in found:
+                r = rules.setdefault((x["status"], x["rule"]), {"status": x["status"], "rule": x["rule"], "count": 0,
+                                                                "instead": x["instead"], "source": x["source"]})
+                r["count"] += 1
+    listed = sorted(rules.values(), key=lambda r: (order[r["status"]], -r["count"], r["rule"]))
+    count = Counter()
+    for r in listed:
+        count[r["status"]] += r["count"]
+    nxt = []
+    if rules.get(("unsupported", "type")) and not any((p / "dbt_project.yml").is_file() for p in map(Path, a.path)):
+        nxt.append("the old tables' types: migrate-dbt gives each model's columns the type a Warehouse stores")
+    if count["unsupported"]:
+        first = next(f for f in per_file if any(x["status"] == "unsupported" for x in f["findings"]))
+        nxt.append(f"rewrite what a Warehouse does not run, starting with {first['file']}; each rule's `instead` "
+                   f"says how")
+    return reply({
+        "summary": f"{count['unsupported']} findings a Warehouse does not run, {count['preview']} in preview, "
+                   f"{count['review']} to review, in {len(per_file)} of {len(items)} files and tasks",
+        "read": read, "checked": f"the Microsoft Learn pages each rule names, as they were on {warehouse.CHECKED}: "
+                                 f"read them again before you trust an old result",
+        "rules": listed, "files": per_file, **({"next": nxt} if nxt else {})})

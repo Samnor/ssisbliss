@@ -134,11 +134,10 @@ cut to the column's scale, because SSIS cuts them; T-SQL would round them. A Loo
 becomes a `left join`, and one that fails on them becomes a `join`. A Conditional Split output keeps the rows
 whose first true condition is its own, as in SSIS.
 
-What a Warehouse does not run is rewritten where the rewrite is sure:
-- `FORMAT` with a date pattern becomes `CONVERT` with a style.
-- Rows counted from system views come from `ssisbliss_rows()`, a macro of generated rows.
-
-Anything else is reported. Tests come from what the old tables enforced: `not_null` and `unique` from NOT NULL
+What a Warehouse does not run is rewritten where the rewrite is sure: rows counted from system views come from
+`ssisbliss_rows()`, a macro of generated rows. Every model is then checked as `migrate-check` checks it. If a
+Warehouse does not run something in a model, that model is a draft with a TODO. Anything the pages leave open
+is listed under `warehouse`. Tests come from what the old tables enforced: `not_null` and `unique` from NOT NULL
 columns, primary keys and MERGE keys. A Warehouse does not enforce keys.
 
 Every model starts with the package and task that loaded the old table, and with what to check (`NOTE`,
@@ -180,6 +179,34 @@ on the same day. `not_mapped` lists tables the packages' loads do not show writi
 that was not followed writes; they are kept with their rows anyway. `missing` lists tables in the map that are
 not on the server.
 
+## What a Warehouse would not run: `ssisbliss migrate-check`
+
+```bash
+ssisbliss migrate-check path/to/dbt-project                        # after dbt compile: the SQL dbt sends
+ssisbliss migrate-check --dir path/to/ssis path/to/database-project  # the old estate, before it moves
+```
+
+fabricsim runs the Fabric items in SQL Server, which runs everything SQL Server runs. This command covers what
+the simulator cannot. It reads files only. A dbt project is read as dbt compiled it (`target/compiled`). Without
+a compile, the command reads the models with jinja taken out, and each branch of an `{% if %}` is checked on its
+own. A folder or file of `.sql` is read as T-SQL. `--dir` reads the SQL in the packages: Execute SQL tasks and
+data flow sources.
+
+Each rule comes from a Microsoft Learn page and names it in `source`. For a function or a statement, the rule
+uses the "Applies to" line on its reference page. If that line does not list "Warehouse in Microsoft Fabric", the
+Warehouse does not run it. The pages were read on 2026-12-03 (`warehouse.CHECKED`). Read them again before you
+trust an old result.
+
+| Status | Meaning | Examples |
+|---|---|---|
+| `unsupported` | the page says a Warehouse does not run it | table hints (`NOLOCK`), `OPTION (MAXDOP)`, recursive CTEs, `FOR XML`, `FOR JSON` in a subquery, cursors, `NEXT VALUE FOR`, `@@ROWCOUNT`, `SCOPE_IDENTITY()`, `NEWSEQUENTIALID()`, `SYSDATETIMEOFFSET()`, `INSERT ... EXEC`, `##temp`, computed columns, a variable in CTAS, a query that reads system views and user tables, a kept column of a type a Warehouse does not store |
+| `preview` | the page says it is a preview feature | a nested CTE |
+| `review` | the pages leave it open | `PIVOT` (missing from the Fabric syntax of `FROM`), a query hint the page does not list, a four-part name |
+
+A type only counts where it is kept: in a column of a table, or in a column of the model's outermost `SELECT`.
+The data types page allows any type in memory. Some things a SQL Server habit would doubt do run on a Warehouse,
+according to their pages: `FORMAT`, `STRING_AGG`, `TRY_CAST`, `GENERATE_SERIES`, `MERGE`, and IDENTITY columns.
+
 ## Verifying a migration: `ssisbliss migrate-verify`
 
 ```bash
@@ -220,6 +247,7 @@ Each entry records what a step taught us and what it means for the next one.
 | An answer key from real SSIS | a migrated load is checked against what the old one wrote, row by row, without the old server | built: `lab/mock-answer.json` from `lab.py mock`; `migrate-answer` for your own estate |
 | Volatile columns from the estate | the columns a migration cannot reproduce (timestamps, run ids) are found in the loads and defaults, not listed by hand | built: `migrate-answer` finds the five the mock names by hand |
 | Fabric without Fabric | the translated loads run and are checked on a laptop: collation, types, row by row | built: `fabricsim/` with dbt-sqlserver; `migrate-verify` |
+| T-SQL a Warehouse would not run | what the simulator accepts and a Warehouse refuses is found before Fabric, with the page that says so | built: `migrate-check`, also run on every model `migrate-dbt` writes |
 | Comparing as data, not as types | surrogate keys, the seventh digit and `datetime` rounding are not reported as wrong, so what is reported is wrong | built: `migrate-verify` |
 | Loads in stored procedures, event handlers and temp tables | estates that load through procedures are mapped from the code that runs, not only from the package | built: `--sql` follows `EXEC` into the database project |
 | Archive versus source system | a database written by no package looks the same either way in the files | open: needs the server (`is_read_only`) |
@@ -355,7 +383,24 @@ Two things are learned. First, the volatile columns can be read from the estate 
 followed to what sets it. Second, a load that filters on the clock is the case to ask about in a workshop: no
 key holds what it would write on another day.
 
+**2026-12-03, what a Warehouse would not run.** fabricsim is SQL Server, so it runs T-SQL that a Warehouse
+refuses. `migrate-check` covers that gap with rules from the Learn pages. For functions and statements it uses
+each page's "Applies to" line, because the surface-area page does not name functions. Learned:
+  - **An assumption was wrong, and only the pages showed it.** `migrate-dbt` rewrote `FORMAT` as `CONVERT`
+    because "a Warehouse has no `FORMAT`". That holds for older Synapse pools, not for Fabric: the `FORMAT` page
+    lists Warehouse in Microsoft Fabric. The rewrite is gone. The date dimension keeps its `FORMAT`, and on
+    fabricsim all 30 tables are still the same as the answer key. A rule that cites no page is a guess. Each rule
+    now names its page and the date it was read.
+  - **What does not move is what SQL Server habit writes.** The pages exclude `NOLOCK` and every other table
+    hint, `@@ROWCOUNT`, `SCOPE_IDENTITY()`, cursors, sequences and `SYSDATETIMEOFFSET()`. These are the usual tools
+    of hand-written ETL procedures, and they are what a lift-and-shift of procedures runs into.
+  - **The mock estate is clean apart from its types.** In the old SQL, 51 findings: 50 are types (`nvarchar`,
+    `datetime`, `money`, `tinyint`, `datetime2(7)`), which `migrate-dbt` maps. The other is the date dimension,
+    which reads `sys.all_objects` and fills a user table in one query. The generated project and the hand-written
+    one have no findings. A real estate will have more, so this is the first command to run on one.
+  - **The mock is too clean to test the rules.** The rules are tested on their own cases. A harder mock estate,
+    with procedures as they are really written, is what would test them end to end.
+
 Next, and still without Fabric:
 - Spark SQL for dbt-fabricspark, where silver and gold are Lakehouses.
-- T-SQL that the Warehouse does not support, found in every model, not only the rewrites `migrate-dbt` knows:
-  the simulator accepts what SQL Server accepts.
+- A harder mock estate: procedures with hints, cursors and `@@ROWCOUNT` logging, as estates write them.

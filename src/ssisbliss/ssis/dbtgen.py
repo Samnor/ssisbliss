@@ -14,8 +14,9 @@ a model the translation could not finish is a draft, with what is left marked TO
 
 Each model gives its columns the old table's types, as a Fabric Warehouse has them (ssisexpr.fabric_type). A data
 flow's decimals are cut to the column's scale, as SSIS cuts them; an INSERT's are rounded, as SQL Server rounds.
-What a Warehouse does not run is rewritten where there is a sure rewrite (FORMAT with a date pattern becomes
-CONVERT, rows counted from system views come from generated rows) and reported where there is not.
+What a Warehouse does not run is rewritten where there is a sure rewrite (rows counted from system views come
+from generated rows). Every model is then checked as a Warehouse would take it (warehouse.check): what it does not
+run is a TODO, and what the pages leave open is reported.
 """
 from __future__ import annotations
 
@@ -214,9 +215,6 @@ def q(name: str) -> str:
     return name if re.fullmatch(r"[A-Za-z_]\w*", name) and name.lower() not in _RESERVED else f"[{name}]"
 
 
-_FORMATS = {"yyyyMMdd": ("char(8)", 112), "yyyy-MM-dd": ("char(10)", 23), "yyyy-MM": ("char(7)", 126),
-            "yyyyMM": ("char(6)", 112), "yyyy": ("char(4)", 112), "HH:mm:ss": ("char(8)", 108),
-            "yyyy-MM-dd HH:mm:ss": ("char(19)", 120)}
 _SYSTEM = ("sys", "information_schema")
 
 
@@ -346,21 +344,8 @@ class Renderer:
         return True
 
     def rewrite(self, tree):
-        """FORMAT with a date pattern becomes CONVERT; types become the Warehouse's."""
+        """Types become the Warehouse's."""
         from sqlglot import exp
-        import sqlglot
-        for f in list(tree.find_all(exp.TimeToStr, exp.NumberToStr)):
-            text = f.sql(dialect="tsql")
-            m = re.fullmatch(r"FORMAT\((.*), '([^']*)'\)", text, re.S)
-            if isinstance(f, exp.TimeToStr) and m and m.group(2) in _FORMATS:
-                typ, style = _FORMATS[m.group(2)]
-                f.replace(sqlglot.parse_one(f"CONVERT({typ}, {f.this.sql(dialect='tsql')}, {style})", dialect="tsql"))
-                note = "FORMAT with a date pattern became CONVERT with a style (a Warehouse has no FORMAT)"
-                if note not in self.model.notes:
-                    self.model.notes.append(note)
-            else:
-                self.model.warehouse.append(f"{text}: a Warehouse has no FORMAT")
-                self.model.todo.append(f"{text}: write it with CONVERT, CAST or string functions")
         for dt in list(tree.find_all(exp.DataType)):
             if not dt.this or dt.find_ancestor(exp.DataType) is not None:
                 continue
@@ -1000,9 +985,22 @@ def scaffold(packages: dict[str, Package], settings, procedures: dict, ddl: dict
             m.todo.append(f"the translation failed: {type(e).__name__}: {e}")
         if m.todo and not m.sql:
             m.sql = "select 1 as todo  -- TODO: see the notes above"
+        elif m.sql:
+            _check_warehouse(m)
         models.append(m)
     files = _files(models, resolve, rows, doc, name)
     return {"models": models, "files": files, "doc": doc}
+
+
+def _check_warehouse(m: Model) -> None:
+    """The model as a Warehouse would take it: what it does not run becomes a TODO."""
+    from . import warehouse
+    for f in [f for text in warehouse.strip_jinja(m.sql) for f in warehouse.check(text)]:
+        line = f"{f['status']}: {f['rule']}: {f['what']}; instead: {f['instead']} ({f['source']})"
+        if line not in m.warehouse:
+            m.warehouse.append(line)
+            if f["status"] == "unsupported":
+                m.todo.append(f"a Warehouse does not run {f['rule']} ({f['what']}): {f['instead']}")
 
 
 def _translate(m: Model, loads: list[Load], resolve: Resolver, table: Table | None, models: list[Model],

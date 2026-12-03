@@ -11,8 +11,9 @@ sides: the old source systems, as on premises, and the Fabric items, one databas
 | `meta` | the SQL database for pipeline control tables | (not needed by the mock: dbt replaces them) |
 
 It shows the collation (case-sensitive comparisons and names), the types the items take, and whether the
-translated loads give the rows the old ones gave. It cannot show Fabric's engine: distributed execution, V-Order, or T-SQL that SQL Server accepts and a Warehouse refuses (keep to the surface in
-`docs/fabric-migration.md`).
+translated loads give the rows the old ones gave. It cannot show Fabric's engine: distributed execution, V-Order, or T-SQL that SQL Server accepts and a Warehouse refuses.
+For that last one, run `ssisbliss migrate-check` on the dbt project. It checks every model against the Microsoft
+Learn pages for the Warehouse's T-SQL surface.
 
 ## Run it on the mock estate
 

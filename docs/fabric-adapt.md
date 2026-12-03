@@ -141,7 +141,10 @@ that table landed in bronze first).
 
 `ssisbliss migrate-dbt --dir ... --sql ... --out ../estate-dbt` writes the dbt project from the same mapping: a
 model or snapshot per table, with its load translated (docs/fabric-migration.md). Start with the `draft` models,
-then the `review` ones. Keep the project in its own repository, not in this one.
+then the `review` ones. Keep the project in its own repository, not in this one. Run `ssisbliss migrate-check`
+on the project after every hand edit, and on the old SQL (`--dir` and the database project) to see early what
+will not move as it is. Each rule names the Learn page it comes from. Read those pages again when a result
+matters, because the Warehouse's surface changes quickly.
 
 To check translated loads without Fabric, see [fabricsim/README.md](../fabricsim/README.md). It runs Fabric's
 items as databases in a local SQL Server, runs the dbt project there, and uses `ssisbliss migrate-verify` to

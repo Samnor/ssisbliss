@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- `ssisbliss migrate-check`: finds the T-SQL a Fabric Warehouse would not run. It checks a dbt project (as dbt
+  compiled it, or its models with jinja taken out), the old estate's `.sql` files, or the SQL in its packages
+  (`--dir`). Each finding has a status: `unsupported`, `preview` or `review`. It also says what to write instead,
+  and it names the Microsoft Learn page it comes from. The checks cover:
+  - table and query hints
+  - recursive and nested CTEs
+  - `FOR XML`, cursors, sequences, `@@ROWCOUNT` and `SCOPE_IDENTITY`
+  - queries that read system views and user tables together
+  - computed columns
+  - types a Warehouse does not store
+
+  `migrate-dbt` runs the same check on every model it writes. A model with something a Warehouse does not run is
+  a draft.
+- `migrate-dbt` no longer rewrites `FORMAT` as `CONVERT`. Learn's `FORMAT` page lists Warehouse in Microsoft
+  Fabric, so the rewrite rested on a wrong assumption. The mock estate gives the same rows either way.
 - `ssisbliss migrate-answer`: writes an answer key from a test run of your own estate, for `migrate-verify`.
   Run the packages on a server with synthetic or masked data, then the command reads back every table of the
   estate's databases. It is read-only. It keeps the tables the packages write with their rows, and counts the

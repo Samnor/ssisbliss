@@ -16,7 +16,7 @@ from .commands.about import GUIDE_TOPICS, cmd_commands, cmd_guide
 from .commands.common import Reply, _catalog  # noqa: F401 - _catalog: used by lab tools
 from .commands.deploys import (cmd_activity, cmd_build, cmd_deploy_packages, cmd_deploy_project, cmd_pull,
                                cmd_remove_packages, cmd_rollback, cmd_status, cmd_strays)
-from .commands.migrate import cmd_migrate_answer, cmd_migrate_dbt, cmd_migrate_layers, cmd_migrate_verify
+from .commands.migrate import cmd_migrate_answer, cmd_migrate_check, cmd_migrate_dbt, cmd_migrate_layers, cmd_migrate_verify
 from .commands.read import cmd_deps, cmd_executions, cmd_health, cmd_inspect, cmd_outline, cmd_slow, cmd_versions
 from .commands.skill import cmd_install_skill, skill_text  # noqa: F401 - skill_text: used by the climb
 from .commands.sqlcode import _oledb_providers, cmd_format, cmd_lint, cmd_sql_diff  # noqa: F401 - lab tools
@@ -197,6 +197,17 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--out", required=True, metavar="FILE", help="the answer key to write (JSON)")
     s.add_argument("--force", action="store_true", help="write over --out")
     s.set_defaults(fn=cmd_migrate_answer, transform=None, dbt_adapter=None, gold=None)
+
+    what = "find the T-SQL a Fabric Warehouse would not run, in a dbt project or the old estate's SQL"
+    s = sub.add_parser("migrate-check", help=what, description=what + ". Reads files only. A dbt project is read as "
+                       "dbt compiled it (target/compiled), else its models with jinja taken out; a folder or file of "
+                       ".sql as T-SQL (stored procedures, scripts). Each rule names the Microsoft Learn page it comes "
+                       "from; fabricsim runs SQL Server, which runs all of it (docs/fabric-migration.md).")
+    s.add_argument("path", nargs="*", help="a dbt project folder, a folder of .sql files, or a .sql file")
+    s.add_argument("--dir", action="append", default=[], help="SSIS project folders: the SQL in their packages")
+    s.add_argument("--status", action="append", choices=["unsupported", "preview", "review"],
+                   help="only findings with this status (repeatable)")
+    s.set_defaults(fn=cmd_migrate_check, env=None, server=None, folder=None)
 
     what = "check a migrated estate's Fabric tables against an answer key of what the old loads wrote"
     s = sub.add_parser("migrate-verify", help=what, description=what + ". Read-only. The answer key comes from running "

@@ -29,7 +29,7 @@ EXIT_USAGE = 5
 
 # Commands whose --env/--server is not a deploy target (or that take none): `next` commands get no target.
 _NO_TARGET = {"lint", "format", "sql-diff", "build", "install-skill", "guide", "commands", "mcp",
-              "migrate-answer"}
+              "migrate-answer", "migrate-check"}
 # Top-level keys some commands already give a command in; `next` repeats them so there is one place to look.
 _HINT_KEYS = ("deploy_your_changes", "remove_command", "format_command", "fix")
 

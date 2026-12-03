@@ -234,7 +234,8 @@ def test_the_mock_estate_as_a_dbt_project(capsys, mock, tmp_path):
     assert "tmp_p as (" in product and "FROM tmp_p AS p" in product           # SELECT ... INTO #p
     dimdate = files["models/gold/mock_dw/dimdate.sql"]
     assert "FROM sys.all_objects" not in dimdate and "FROM ({{ ssisbliss_rows() }}) AS a" in dimdate
-    assert "FORMAT(" not in dimdate and "CONVERT(CHAR(8), DATEADD(DAY, i, '2020-01-01'), 112)" in dimdate
+    assert "FORMAT(DATEADD(DAY, i, '2020-01-01'), 'yyyyMMdd')" in dimdate      # a Warehouse runs FORMAT
+    assert "WAREHOUSE:" not in dimdate                                        # nothing it would not run
     assert "macros/ssisbliss_rows.sql" in files
     dimproduct = files["models/gold/mock_dw/dimproduct.sql"]
     assert "materialized='incremental'" in dimproduct and "unique_key='Sku'" in dimproduct
