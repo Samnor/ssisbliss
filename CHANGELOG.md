@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `ssisbliss migrate-layers` maps by schema when a database's schemas do different work (staging, control and the
+  dimensional model in one database). Each schema gets its own role as `database.schema`, and `--map` and
+  `[migration]` accept `database.schema` keys. Control tables in a schema with data go to `meta`. Staging that is
+  updated in place from a higher layer is reported as `updated_in_place` and does not lift the schema.
+- `ssisbliss migrate-layers` recognises an SCD type 2 close that sets the end date from the source, and a table loaded
+  only from control tables as a control table. A CTE, a DELETE's alias, and an alias that a CTE inside an UPDATE
+  reuses are no longer taken for tables.
 - `ssisbliss migrate-layers` follows a data flow source that runs a stored procedure (`EXEC p ?, ? WITH RESULT
   SETS (...)`) into the procedure's body, and counts what a cursor's SELECT reads as read. A temp table that shares a
   name with an alias (`#c` and `... AS c`) is no longer taken for the aliased table.

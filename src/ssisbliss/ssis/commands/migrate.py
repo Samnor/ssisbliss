@@ -362,7 +362,7 @@ def cmd_migrate_answer(a) -> Reply:
     mapped = {t["source"] for t in doc["tables"]}
     tables: dict[str, dict] = {}
     on_server: dict[str, tuple[str, str, str]] = {}
-    for db in sorted(roles):
+    for db in sorted({u.split(".")[0] for u in roles}):
         real = present.get(db)
         if real is None:
             continue
@@ -383,7 +383,7 @@ def cmd_migrate_answer(a) -> Reply:
             volatile.setdefault(t, {})[c] = why
     for key, (real, schema, name) in on_server.items():
         label = f"{real}.{schema}.{name}"
-        if roles[key.split(".")[0]] in ("source", "archive"):
+        if roles.get(layers.unit_of(key, roles)) in ("source", "archive"):
             tables[label] = {"count": cur.execute(f"SELECT COUNT_BIG(*) FROM [{real}].[{schema}].[{name}]").fetchone()[0]}
         else:
             tables[label] = answer.contents(cur, real, schema, name, list(volatile.get(key, {})))
@@ -396,7 +396,8 @@ def cmd_migrate_answer(a) -> Reply:
     out.write_text(answer.dump(key), encoding="utf-8")
 
     missing = sorted(t for t in mapped if t not in on_server)
-    unmapped = sorted(t for t in on_server if t not in mapped and roles[t.split(".")[0]] not in ("source", "archive"))
+    unmapped = sorted(t for t in on_server if t not in mapped
+                      and roles.get(layers.unit_of(t, roles)) not in ("source", "archive"))
     unknown = sorted(t for t in extra if t not in on_server)
     hashed = sorted(t for t, v in tables.items() if "sha256" in v)
     failed = [f"{e['project']}/{e['package']}" for e in executions if e["status"] != "succeeded"]

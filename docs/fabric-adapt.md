@@ -97,6 +97,7 @@ Go through the file and the findings with them. Each decision becomes an edit:
 | Is the database the tool calls an archive really read-only? | confirmed: remove the `#` in front of its `"db" = "archive"` line; not an archive: `"db" = "source"` |
 | Should a read-only archive be loaded once into gold? | `[migration.map]`: `"db" = "gold/history"`. The finding `one_time_load` then says it needs one copy, and dbt reads it as a source |
 | Should a database sit in another layer, or get its own schema? | `[migration.map]`: `"db" = "gold/finance"` |
+| Does one database hold several layers, a schema each? | ssisbliss splits it when its schemas' roles differ; to decide yourself, name the schema: `"db.staging" = "bronze"`. Mapping the whole database (`"db" = "gold"`) keeps it whole |
 | Which databases are not part of the migration (SSISDB, msdb, MDS)? | `exclude = ["ssisdb", "mds"]` |
 | What are the Fabric items called in their workspace? | `[migration.items]`: `bronze = "lh_raw"`, `gold = "wh_dw"` |
 | dbt-fabric (Warehouses, T-SQL) or dbt-fabricspark (Lakehouses, Spark SQL)? | `[migration.dbt]`: `adapter = "fabric"` |

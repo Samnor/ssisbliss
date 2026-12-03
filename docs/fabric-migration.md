@@ -31,9 +31,11 @@ Every write in every package is classified by its shape:
 | merge | `MERGE`, the Slowly Changing Dimension component |
 | log | literals, dates, variables and `COUNT(*)`: log rows, row counts, watermarks (`UPDATE ... SET x = GETDATE()`, `SET x = (SELECT MAX(..) FROM t)`) |
 
-A table written only with log rows is a control table. Log writes do not link layers. A hand-written SCD type 2
-(an `UPDATE` joined to the source that closes the current row, and an `INSERT` into the same table) counts as
-SCD. Execute SQL tasks in event handlers (an OnError handler writing an error log) count too. A temp table carries
+A table written only with log rows is a control table, and so is one loaded only from control tables (a cutoff set
+from the run log). Log writes do not link layers. A hand-written SCD type 2 counts as SCD: an `UPDATE` joined to the
+source that closes the current row, and an `INSERT` into the same table. The UPDATE closes the row either by setting
+literals, dates or variables, or by setting a column that its WHERE uses to find the current row
+(`SET [Valid To] = s.[Valid From] WHERE [Valid To] = @EndOfTime`). Execute SQL tasks in event handlers (an OnError handler writing an error log) count too. A temp table carries
 what filled it to the statement that reads it, so `SELECT ... INTO #t` followed by `INSERT ... FROM #t` still links
 the two databases.
 
@@ -57,7 +59,17 @@ From the writes, each database gets a role:
 | control | only log rows, counts and watermarks | meta |
 
 A database is never below a layer it loads from: one whose role says silver but which loads from gold is lifted
-to gold, and `lifted` says so.
+to gold, and `lifted` says so. The exception is a table that was landed and is then updated in place from a higher
+layer, such as staging given its dimension keys before the facts load. It does not lift its database, and it is
+reported as `updated_in_place`.
+
+Some databases do the work of several layers, each in its own schema. Wide World Importers' warehouse has
+`Integration` (staging and control tables), `Dimension` and `Fact`. Such a database is split: each schema gets a
+role of its own, named `database.schema`, when its schemas' roles fall in different layers. Control tables in a
+schema that also holds data go to `meta`. A schema named `Dimension`, `Dim` or `Fact` counts as dimensions or
+facts. You can also split a database yourself by naming a schema: `--map wwi_dw.integration=bronze`, or the same key
+in `[migration.map]` or `[migration.roles]`. A database mapped or given a role as a whole (`--map wwi_dw=gold`) is
+never split.
 
 The Fabric items depend on what builds silver and gold:
 
@@ -84,6 +96,7 @@ Names, roles, layers and the adapter can all be set per estate in `ssisbliss.tom
 | `one_time_load` | a database no package loads (an archive) is put in a layer | copy it once before the cut-over, after checking it is read-only; dbt reads it as a source |
 | `layer_skip` | a load skips a layer inside Fabric: gold straight from bronze | land it in between, or keep it as a documented exception |
 | `backwards` | a load reads a higher layer (after `--map`) | move it up, or turn the read around |
+| `updated_in_place` | landed tables are updated in place from a higher layer (staging given its dimension keys) | land them as sent, and do the lookups in the models that read them |
 | `bypasses_core` | a mart is loaded from silver, not from the core warehouse | build it from gold |
 | `control_dependency` | a data load reads control tables (a watermark) | keep them in `meta`, pass the values to the pipeline as parameters |
 | `scripted` | Script tasks, Execute Process tasks, script components | rewrite as a notebook or a pipeline activity |
@@ -455,7 +468,27 @@ estate that ssisbliss was not built against. Learned:
     and `Lineage`, and the dimensions and facts, each in its own schema. A role per database puts all of it in
     gold, and 27 of 28 models are drafts. This is the next thing to learn: map by schema, not only by database.
 
+**2026-12-03, a mapping by schema.** The roles are now given per schema when a database's schemas do different
+work. Wide World Importers' warehouse becomes `integration` (landing, bronze), `dimension` and `fact` (gold),
+with `Lineage` and `ETL Cutoff` in `meta`. Learned:
+  - **Splitting was easy. Reading what each schema does was not.** The first split put staging in silver and the
+    dimensions in cleansing. Three parser bugs from before were behind it, and the mock could not show any of them:
+    a CTE (`WITH RowsToCloseOff AS ... UPDATE`) was read as a table; `UPDATE c ... FROM Dimension.City AS c` took
+    the `c` inside the CTE (`City_Staging AS c`), so the dimension's close looked like an update of staging; and
+    `DELETE o FROM Fact.[Order] AS o` read the alias `o` as a table. Aliases are now resolved in the statement's
+    own FROM.
+  - **SCD type 2 has more than one form.** The mock closed rows with `SET ValidTo = @now`. Wide World Importers
+    closes them with the next version's start, `SET [Valid To] = s.[Valid From] WHERE [Valid To] = @EndOfTime`.
+    Both close the current row, and all eight dimensions are now dbt snapshots.
+  - **A rule had to bend for a habit.** Staging is given its dimension keys in place before the facts load, so
+    bronze reads gold. Lifting staging to gold would hide the lineage. It stays in bronze, and
+    `updated_in_place` says that the lookups belong in the fact models.
+  - **What is left is translation.** 20 of 21 models are still drafts. The reasons are now about translating:
+    the dimension close via a CTE in a snapshot, the lineage key the facts read from a control table, and a date
+    dimension filled in a loop. None of them is about the mapping anymore.
+
 Next, and still without Fabric:
-- A mapping by schema, for a database that holds several layers (Wide World Importers' DW).
+- Translating Wide World Importers: snapshots from a CTE close, a lineage key as a dbt variable, and staging
+  lookups folded into the fact models. Then a run in the lab and on fabricsim.
 - Spark SQL for dbt-fabricspark, where silver and gold are Lakehouses.
 - `MERGE` with `OUTPUT` into an audit table, and procedures that call other procedures.

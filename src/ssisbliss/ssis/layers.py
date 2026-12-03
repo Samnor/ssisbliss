@@ -23,6 +23,11 @@ control: meta; export: serving; source and archive stay outside the layers). A l
 it reads from: a database is lifted to the highest layer it is loaded from, and the lift is reported.
 --map DATABASE=LAYER[/SCHEMA] overrides a database's layer.
 
+A database whose schemas do different work (staging, control and the dimensional model, each in its own schema,
+as Wide World Importers' warehouse has them) is split: each schema gets a role of its own, named database.schema.
+That happens when its schemas' roles fall in different layers, or when --map or [migration] names one of its
+schemas (DATABASE.SCHEMA=LAYER).
+
 The checks are what the mapping leads to: tables from two databases that would get the same name in one
 Fabric item, copy packages that become unnecessary when their source and target share a layer, loads that read
 a source system from above bronze (it must be landed first), reads that skip a layer or go backwards, marts
@@ -36,6 +41,7 @@ materialization its loads suggest. An estate's own choices (items, roles, layers
 from __future__ import annotations
 
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from .deps import UNKNOWN_DB, _dataflow_tables, qualified, sql_tables
@@ -49,6 +55,7 @@ ROLE_LAYER = {"landing": "bronze", "copy": "bronze", "cleansing": "silver", "dim
 
 ARCHIVE_NAMES = r"arch|arkiv|hist"
 DIMENSION_NAMES = r"^(dim|fact|d|f)_?[a-z]"
+DIMENSION_SCHEMAS = r"^(dim|dimension|fact)s?$"     # a schema of dimensions or facts (dim.Customer, Fact.Sale)
 
 # data flow component classes (componentClassID, lower case, matched by substring)
 _COPY_OK = ("dataconvert", "datacon", "rowcount", "multicast")
@@ -130,13 +137,21 @@ def statement_shape(tree) -> str | None:
 
 def _scd2_tables(trees) -> set[str]:
     """Tables a hand-written SCD type 2 load keeps history in: in the same SQL, an UPDATE joined to the source that
-    sets only variables, dates and literals (closing the current row), and an INSERT into the same table."""
+    closes the current row, and an INSERT into the same table. It closes the row when it sets only variables, dates
+    and literals, or when it sets a column its WHERE finds the current row by (SET [Valid To] = s.[Valid From]
+    WHERE [Valid To] = @EndOfTime, or ... IS NULL)."""
     from sqlglot import exp
     closed, inserted = set(), set()
     for tree in trees:
         if isinstance(tree, exp.Update) and (tree.args.get("from_") or tree.args.get("from") or tree.args.get("joins")):
-            values = [e.expression for e in tree.expressions if isinstance(e, exp.EQ)]
-            if values and not any(v.find(exp.Column) for v in values):
+            sets = [e for e in tree.expressions if isinstance(e, exp.EQ)]
+            values = [e.expression for e in sets]
+            set_names = {e.this.name.lower() for e in sets if isinstance(e.this, exp.Column)}
+            where = tree.args.get("where")
+            current = where is not None and any(
+                isinstance(c, (exp.EQ, exp.Is)) and isinstance(c.this, exp.Column) and c.this.name.lower() in set_names
+                and not c.expression.find(exp.Column) for c in where.find_all(exp.EQ, exp.Is))
+            if values and (current or not any(v.find(exp.Column) for v in values)):
                 closed |= sql_tables(tree.sql(dialect="tsql"))[1]
         elif isinstance(tree, exp.Insert):
             inserted |= sql_tables(tree.sql(dialect="tsql"))[1]
@@ -498,12 +513,28 @@ class Settings:
 
 # ------------------------------------------------------------------------------------- the map --
 
+_SPLIT: ContextVar[frozenset[str]] = ContextVar("split", default=frozenset())   # databases mapped by schema
+
+
 def _db(table: str) -> str:
-    return table.partition(".")[0]
+    """The unit a table belongs to: its database, or database.schema in a database split by schema."""
+    db, _, rest = table.partition(".")
+    return f"{db}.{rest.partition('.')[0]}" if db in _SPLIT.get() and rest else db
 
 
 def _rest(table: str) -> str:
     return table.partition(".")[2]
+
+
+def unit_of(table: str, units) -> str:
+    """The database (or database.schema) that a layer map's databases name the table under."""
+    db, schema = (table.lower().split(".") + ["", ""])[:2]
+    return f"{db}.{schema}" if f"{db}.{schema}" in units else db
+
+
+def source_name(unit: str) -> str:
+    """A dbt source's name, or a folder's, for a database or database.schema."""
+    return unit.replace(".", "_")
 
 
 @dataclass
@@ -529,7 +560,7 @@ def _roles(dbs: dict[str, Database], writes: list[Write], facts: dict[str, Packa
     dimension_name = re.compile(settings.dimension_names, re.I)
     by_db: dict[str, list[Write]] = {}
     for w in writes:
-        if w.shape != "log" and _db(w.table) != UNKNOWN_DB:
+        if w.shape != "log" and w.table not in control and _db(w.table) != UNKNOWN_DB:
             by_db.setdefault(_db(w.table), []).append(w)
     # first the databases no data is loaded into: they decide what counts as coming from outside
     for name, d in dbs.items():
@@ -551,7 +582,8 @@ def _roles(dbs: dict[str, Database], writes: list[Write], facts: dict[str, Packa
         shapes = [w.shape for w in mine]
         external = [w for w in mine if w.external or (w.inputs and all(_db(i) in outside for i in w.inputs))]
         estate_inputs = {_db(i) for w in mine for i in w.inputs} - outside - {name, UNKNOWN_DB}
-        dimfact = [t for t in d.tables if dimension_name.match(t.rsplit(".", 1)[-1])]
+        dimfact = [t for t in d.tables if dimension_name.match(t.rsplit(".", 1)[-1])
+                   or re.match(DIMENSION_SCHEMAS, t.split(".")[1] if t.count(".") == 2 else "", re.I)]
         merges = shapes.count("merge") + shapes.count("scd")
         aggs, copies = shapes.count("aggregate"), shapes.count("copy")
         readers = d.readers - d.writers
@@ -578,6 +610,16 @@ def _roles(dbs: dict[str, Database], writes: list[Write], facts: dict[str, Packa
             d.evidence.append("no package in the estate reads it")
 
 
+def _landed(writes: list[Write]) -> set[str]:
+    """Tables loaded by a copy, or from outside the estate (source systems, files, scripts)."""
+    return {w.table for w in writes if w.shape == "copy" or w.external}
+
+
+def _in_place(w: Write) -> bool:
+    """A write that changes rows a copy landed, not a load of its own."""
+    return w.shape != "copy" and not w.external
+
+
 def _mart_check(dbs: dict[str, Database]) -> None:
     """A cleansing database loaded from the dimensional layer, and from nothing below silver, is a mart."""
     core = {n for n, d in dbs.items() if d.role == "dimensional"}
@@ -601,7 +643,48 @@ def layer_map(packages: dict[str, Package], settings: Settings | None = None, wi
     for w in writes:
         shapes.setdefault(w.table, set()).add(w.shape)
     control = {t for t, s in shapes.items() if s == {"log"}}
+    # and a table loaded only from control tables and itself is one too (a cutoff set from the run log)
+    loaded: dict[str, set[str]] = {}
+    for w in writes:
+        if w.shape != "log":
+            loaded.setdefault(w.table, set()).update(w.inputs or {""})
+    while more := {t for t, i in loaded.items() if t not in control and i <= control | {t} and i - {t}}:
+        control |= more
 
+    # a database is split by schema when the settings name one of its schemas, or when its schemas, each taken on
+    # its own, would go to different layers
+    named = {k.split(".")[0] for k in (*settings.map, *settings.roles, *settings.exclude) if "." in k}
+    schemas: dict[str, set[str]] = {}
+    for w in writes:
+        if w.table.count(".") == 2 and w.table.partition(".")[0] != UNKNOWN_DB:
+            schemas.setdefault(w.table.partition(".")[0], set()).add(w.table.split(".")[1])
+    pinned = {k for k in (*settings.map, *settings.roles, *settings.exclude) if "." not in k}  # decided whole
+    several = {db for db, s in schemas.items() if len(s) > 1} - named - pinned
+    split = named
+    if several:
+        probe = _units(facts, writes, control, settings, named | several)
+        split = named | {db for db in several
+                         if len({d.layer for n, d in probe.items() if n.partition(".")[0] == db}) > 1}
+    dbs = _units(facts, writes, control, settings, split)
+    token = _SPLIT.set(frozenset(split))
+    try:
+        return _layer_doc(dbs, facts, writes, control, settings, with_tables, procedures)
+    finally:
+        _SPLIT.reset(token)
+
+
+def _units(facts: dict[str, PackageFacts], writes: list[Write], control: set[str], settings: Settings,
+           split: set[str]) -> dict[str, Database]:
+    """The databases (and schemas of split databases) with their roles and layers."""
+    token = _SPLIT.set(frozenset(split))
+    try:
+        return _build(facts, writes, control, settings)
+    finally:
+        _SPLIT.reset(token)
+
+
+def _build(facts: dict[str, PackageFacts], writes: list[Write], control: set[str],
+           settings: Settings) -> dict[str, Database]:
     dbs: dict[str, Database] = {}
     def db(name: str) -> Database:
         return dbs.setdefault(name, Database(name))
@@ -615,7 +698,7 @@ def layer_map(packages: dict[str, Package], settings: Settings | None = None, wi
                 continue
             d = db(_db(w.table))
             d.writers.add(f.key)
-            if w.shape != "log":
+            if w.shape != "log" and w.table not in control:
                 d.tables.add(w.table)
                 d.inputs |= {_db(i) for i in w.inputs if _db(i) != UNKNOWN_DB and i not in control}
         for t in f.exports:
@@ -638,13 +721,19 @@ def layer_map(packages: dict[str, Package], settings: Settings | None = None, wi
         else:
             d.layer = ROLE_LAYER[d.role]
 
-    # a layer is never below a layer it is loaded from
+    # a layer is never below a layer it is loaded from; a landed table updated in place from above (staging
+    # given its dimension keys before the facts load) does not lift it: that is reported as updated_in_place
+    landed = _landed(writes)
+    lifting: dict[str, set[str]] = {}
+    for w in writes:
+        if w.shape != "log" and _db(w.table) in dbs and not (w.table in landed and _in_place(w)):
+            lifting.setdefault(_db(w.table), set()).update(_db(i) for i in w.inputs if i not in control)
     for _ in range(len(dbs)):
         changed = False
         for d in dbs.values():
             if d.mapped or d.layer not in LAYERS:
                 continue
-            for i in d.inputs:
+            for i in lifting.get(d.name, ()):
                 src = dbs.get(i)
                 if src and src.layer in LAYERS and ORDER[src.layer] > ORDER[d.layer]:
                     d.lifted_from, d.layer, changed = d.layer, src.layer, True
@@ -654,10 +743,17 @@ def layer_map(packages: dict[str, Package], settings: Settings | None = None, wi
     # marts get a schema of their own in gold: the part of the name after the core warehouse's
     core = sorted(n for n, d in dbs.items() if d.role == "dimensional")
     for d in dbs.values():
-        if d.role == "mart" and d.schema is None and d.layer == "gold":
+        if d.role == "mart" and d.schema is None and d.layer == "gold" and "." not in d.name:
             prefix = next((c for c in core if d.name.startswith(c + "_")), None)
             d.schema = d.name[len(prefix) + 1:] if prefix else d.name
+        if "." in d.name:
+            d.evidence.append(f"a schema of {d.name.split('.')[0]}, whose schemas do different work: each has a role "
+                              f"of its own")
+    return dbs
 
+
+def _layer_doc(dbs: dict[str, Database], facts: dict[str, PackageFacts], writes: list[Write], control: set[str],
+               settings: Settings, with_tables: bool, procedures) -> dict:
     kinds = settings.kinds(_gold_kind(dbs, facts))
     items = {layer: (settings.items.get(layer) or f"{'lh' if kinds[layer] == 'lakehouse' else 'wh'}_{layer}",
                      kinds[layer]) for layer in LAYERS}
@@ -685,8 +781,10 @@ def layer_map(packages: dict[str, Package], settings: Settings | None = None, wi
                             | (d.read if d.role in ("archive", "source") and d.layer in LAYERS
                                or d.role == "archive" else set())):
                 row: dict = {"source": t, "layer": d.layer, "target": target_of(t, dbs, items)}
-                if dbt and (d.layer == "bronze" or d.layer in LAYERS and d.role in ("archive", "source")):
-                    row["dbt"] = {"source": f"source('{d.name}', '{t.rsplit('.', 1)[-1]}')"}
+                if t in control and d.layer in LAYERS:   # a control table in a schema that holds data: meta
+                    row = {"source": t, "layer": "meta", "target": f"{items['meta'][0]}.{_rest(t)}"}
+                elif dbt and (d.layer == "bronze" or d.layer in LAYERS and d.role in ("archive", "source")):
+                    row["dbt"] = {"source": f"source('{source_name(d.name)}', '{t.rsplit('.', 1)[-1]}')"}
                 elif t in models:
                     row["dbt"] = models[t]
                 rows.append(row)
@@ -698,7 +796,7 @@ def _model(table: str, dbs: dict[str, Database], shapes: set[str], watermarked: 
     """A dbt model (or snapshot) for a table in silver or gold, with the materialization its loads suggest."""
     d = dbs[_db(table)]
     name = table.rsplit(".", 1)[-1]
-    folder = f"{d.layer}/{d.schema or d.name}"
+    folder = f"{d.layer}/{d.schema or source_name(d.name)}"
     if "scd" in shapes:
         return {"snapshot": f"snapshots/{folder}/{name}.sql", "name": name,
                 "why": "an SCD component keeps history: a dbt snapshot does the same"}
@@ -801,6 +899,7 @@ def _checks(dbs: dict[str, Database], facts: dict[str, PackageFacts], writes: li
 
     # reads that need landing first, skip a layer, go backwards, or bypass the core warehouse
     skips: dict[tuple[str, str, str], set[str]] = {}
+    landed = _landed(data_writes)
     for w in data_writes:
         b = dbs.get(_db(w.table))
         if b is None or b.layer not in LAYERS:
@@ -817,6 +916,8 @@ def _checks(dbs: dict[str, Database], facts: dict[str, PackageFacts], writes: li
             gap = ORDER[b.layer] - ORDER[a.layer]
             if gap >= 2:
                 skips.setdefault(("layer_skip", w.package, f"{a.layer}->{b.layer}"), set()).add(i)
+            elif gap < 0 and w.table in landed and _in_place(w):
+                skips.setdefault(("updated_in_place", w.package, f"{a.name}->{b.name}"), set()).add(w.table)
             elif gap < 0:
                 skips.setdefault(("backwards", w.package, f"{a.layer}->{b.layer}"), set()).add(i)
             if b.role == "mart" and a.role == "cleansing":
@@ -827,6 +928,8 @@ def _checks(dbs: dict[str, Database], facts: dict[str, PackageFacts], writes: li
         message = {"needs_landing": f"{pkg} loads {to} straight from {frm}, which stays on SQL Server: {listed}",
                    "layer_skip": f"{pkg} loads {to} straight from {frm}: {listed}",
                    "backwards": f"{pkg} loads {to} from the higher layer {frm}: {listed}",
+                   "updated_in_place": f"{pkg} lands tables in {to}, then updates them in place from the higher "
+                                       f"{frm} (keys looked up before a load further up): {listed}",
                    "bypasses_core": f"{pkg} loads the mart {to} from {frm}, not from the core warehouse: {listed}"}[kind]
         if kind == "needs_landing":
             suggestion = ("land these tables in bronze with a pipeline (Copy activity or Copy job) first"
@@ -836,6 +939,9 @@ def _checks(dbs: dict[str, Database], facts: dict[str, PackageFacts], writes: li
         elif kind == "layer_skip":
             suggestion = ("land the table in the layers between first, or accept the skip on purpose (it is then a "
                           "documented exception)")
+        elif kind == "updated_in_place":
+            suggestion = ("land them as the source sends them, and do the lookups in the models that read them"
+                          + (": in dbt, a join to the dimensions in the fact's model" if dbt else ""))
         elif kind == "backwards":
             suggestion = "move the load up a layer (--map) or turn the read around; a medallion only reads downwards"
         else:
@@ -885,21 +991,21 @@ def _checks(dbs: dict[str, Database], facts: dict[str, PackageFacts], writes: li
 
 
 ORDER_KINDS = ("name_collision", "dbt_name_collision", "redundant_copy", "needs_landing", "one_time_load", "backwards",
-               "layer_skip",
+               "updated_in_place", "layer_skip",
                "bypasses_core", "control_dependency", "scripted", "not_followed", "unknown_database")
 
 
 def _dbt_plan(d: Database, settings: Settings, items: dict) -> dict | None:
     """Where a database goes in the dbt project."""
     if d.layer == "bronze":
-        return {"sources": d.name, "how": f"loaded by pipelines into {items['bronze'][0]}, not by dbt; dbt reads it "
-                                          f"with source('{d.name}', ...)"}
+        return {"sources": source_name(d.name), "how": f"loaded by pipelines into {items['bronze'][0]}, not by dbt; "
+                                                       f"dbt reads it with source('{source_name(d.name)}', ...)"}
     if d.layer in LAYERS and d.role in ("archive", "source"):
-        return {"sources": d.name, "how": f"loaded once by a pipeline into {items[d.layer][0]}"
-                                          f"{'.' + d.schema if d.schema else ''}, not by dbt; dbt reads it with "
-                                          f"source('{d.name}', ...)"}
+        return {"sources": source_name(d.name), "how": f"loaded once by a pipeline into {items[d.layer][0]}"
+                                                       f"{'.' + d.schema if d.schema else ''}, not by dbt; dbt reads "
+                                                       f"it with source('{source_name(d.name)}', ...)"}
     if d.layer in ("silver", "gold"):
-        return {"models": f"models/{d.layer}/{d.schema or d.name}",
+        return {"models": f"models/{d.layer}/{d.schema or source_name(d.name)}",
                 "how": f"dbt-{settings.adapter} builds it in {items[d.layer][0]}"}
     if d.layer == "meta":
         return {"how": "watermarks become incremental models and run logs come from dbt's run_results.json; keep only "

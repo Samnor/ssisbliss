@@ -273,9 +273,10 @@ END;
 """
 
 
-def _exec_source_package() -> bytes:
-    """A data flow whose OLE DB source runs a procedure (SQL command, as Wide World Importers' daily ETL does)."""
-    from xml.sax.saxutils import escape
+def _package(flows: list[tuple[str, str]], sql: list[str] = ()) -> bytes:
+    """A package with a source connection (WWI) and a warehouse connection (WWI_DW): a data flow per (source SQL,
+    staging table), and Execute SQL tasks on the warehouse."""
+    from xml.sax.saxutils import escape, quoteattr
 
     def cm(name, db, n):
         return (f'<DTS:ConnectionManager DTS:refId="Package.ConnectionManagers[{name}]" DTS:ObjectName="{name}" '
@@ -283,24 +284,33 @@ def _exec_source_package() -> bytes:
                 f'<DTS:ConnectionManager DTS:ConnectionString="Data Source=.;Initial Catalog={db};Provider=SQLNCLI11.1;'
                 f'Integrated Security=SSPI;" /></DTS:ObjectData></DTS:ConnectionManager>')
 
-    def comp(cls, name, conn, props):
+    def comp(flow, cls, name, conn, props):
         p = "".join(f'<property name="{k}">{escape(v)}</property>' for k, v in props.items())
-        return (f'<component refId="Package\\Extract\\{name}" componentClassID="{cls}" name="{name}"><properties>{p}'
-                f'</properties><connections><connection refId="Package\\Extract\\{name}.Connections[OleDbConnection]" '
+        return (f'<component refId="Package\\{flow}\\{name}" componentClassID="{cls}" name="{name}"><properties>{p}'
+                f'</properties><connections><connection refId="Package\\{flow}\\{name}.Connections[OleDbConnection]" '
                 f'name="OleDbConnection" connectionManagerID="Package.ConnectionManagers[{conn}]" '
                 f'connectionManagerRefId="Package.ConnectionManagers[{conn}]" /></connections></component>')
-    command = "EXEC Integration.GetCityUpdates ?, ?\nWITH RESULT SETS\n(\n    (\n        [WWI City ID] int,\n" \
-              "        City nvarchar(50)\n    )\n);"
-    flow = ('<DTS:Executable DTS:refId="Package\\Extract" DTS:ExecutableType="Microsoft.Pipeline" '
-            'DTS:ObjectName="Extract"><DTS:ObjectData><pipeline version="1"><components>'
-            + comp("Microsoft.OLEDBSource", "Source", "Src", {"AccessMode": "2", "SqlCommand": command})
-            + comp("Microsoft.OLEDBDestination", "Staging", "Dw",
-                   {"AccessMode": "3", "OpenRowset": "[Integration].[City_Staging]"})
-            + '</components></pipeline></DTS:ObjectData></DTS:Executable>')
+    tasks = "".join(
+        f'<DTS:Executable DTS:refId="Package\\Extract {i}" DTS:ExecutableType="Microsoft.Pipeline" '
+        f'DTS:ObjectName="Extract {i}"><DTS:ObjectData><pipeline version="1"><components>'
+        + comp(f"Extract {i}", "Microsoft.OLEDBSource", "Source", "Src", {"AccessMode": "2", "SqlCommand": command})
+        + comp(f"Extract {i}", "Microsoft.OLEDBDestination", "Staging", "Dw", {"AccessMode": "3", "OpenRowset": table})
+        + '</components></pipeline></DTS:ObjectData></DTS:Executable>' for i, (command, table) in enumerate(flows, 1))
+    tasks += "".join(
+        f'<DTS:Executable DTS:refId="Package\\SQL {i}" DTS:ExecutableType="Microsoft.ExecuteSQLTask" DTS:ObjectName="SQL {i}">'
+        f'<DTS:ObjectData><SQLTask:SqlTaskData xmlns:SQLTask="www.microsoft.com/sqlserver/dts/tasks/sqltask" '
+        f'SQLTask:Connection="{{00000000-0000-0000-0000-000000000002}}" SQLTask:SqlStatementSource={quoteattr(q)} />'
+        f'</DTS:ObjectData></DTS:Executable>' for i, q in enumerate(sql, 1))
     return (f'<?xml version="1.0"?><DTS:Executable xmlns:DTS="www.microsoft.com/SqlServer/Dts" DTS:refId="Package" '
             f'DTS:ExecutableType="Microsoft.Package" DTS:ObjectName="DailyETL"><DTS:ConnectionManagers>'
-            f'{cm("Src", "WWI", 1)}{cm("Dw", "WWI_DW", 2)}</DTS:ConnectionManagers><DTS:Executables>{flow}'
+            f'{cm("Src", "WWI", 1)}{cm("Dw", "WWI_DW", 2)}</DTS:ConnectionManagers><DTS:Executables>{tasks}'
             f'</DTS:Executables></DTS:Executable>').encode()
+
+
+def _exec_source_package() -> bytes:
+    """A data flow whose OLE DB source runs a procedure (SQL command, as Wide World Importers' daily ETL does)."""
+    return _package([("EXEC Integration.GetCityUpdates ?, ?\nWITH RESULT SETS\n(\n    (\n        [WWI City ID] int,\n"
+                      "        City nvarchar(50)\n    )\n);", "[Integration].[City_Staging]")])
 
 
 def test_a_data_flow_source_that_runs_a_procedure_is_followed(capsys, tmp_path):
@@ -324,3 +334,77 @@ def test_a_data_flow_source_that_runs_a_procedure_is_followed(capsys, tmp_path):
         ("wwi_dw.integration.city_staging", frozenset({"wwi.application.cities", "wwi.application.cities_archive"}))]
     code, doc = run(capsys, "migrate-check", str(tmp_path / "sql"))
     assert {"cursor", "FOR SYSTEM_TIME"} <= {r["rule"] for r in doc["rules"]}
+
+
+# Wide World Importers' warehouse in small: one database whose schemas do different work. Integration holds the
+# staging tables (landed from the source) and the control tables; Dimension is kept as SCD type 2 from staging;
+# Fact is loaded from staging after staging is given its dimension keys in place.
+WWI_DW_SQL = [
+    "INSERT INTO Integration.Lineage (TableName, Started) VALUES (N'City', SYSDATETIME())",
+    "UPDATE Integration.[ETL Cutoff] SET CutoffTime = (SELECT MAX(l.Started) FROM Integration.Lineage AS l) "
+    "WHERE TableName = N'City'",
+    "WITH RowsToCloseOff AS (SELECT c.CityID, MIN(c.ValidFrom) AS ValidFrom FROM Integration.City_Staging AS c "
+    "GROUP BY c.CityID) UPDATE c SET c.ValidTo = r.ValidFrom FROM Dimension.City AS c JOIN RowsToCloseOff AS r "
+    "ON r.CityID = c.CityID WHERE c.ValidTo = '99991231';\n"
+    "INSERT Dimension.City (CityID, Name, ValidFrom, ValidTo) SELECT CityID, Name, ValidFrom, '99991231' "
+    "FROM Integration.City_Staging;",
+    "UPDATE s SET s.CityKey = c.CityKey FROM Integration.Sale_Staging AS s JOIN Dimension.City AS c "
+    "ON c.CityID = s.CityID AND c.ValidTo = '99991231'",
+    "DELETE o FROM Fact.Sale AS o WHERE o.SaleID IN (SELECT SaleID FROM Integration.Sale_Staging);\n"
+    "INSERT Fact.Sale (SaleID, CityKey, Amount) SELECT SaleID, ISNULL(CityKey, 0), Amount FROM Integration.Sale_Staging;",
+]
+WWI_FLOWS = [("SELECT CityID, Name, ValidFrom FROM Application.Cities", "[Integration].[City_Staging]"),
+             ("SELECT SaleID, CityID, Amount FROM Sales.Invoices", "[Integration].[Sale_Staging]")]
+
+
+@pytest.fixture
+def wwi_like(tmp_path):
+    (tmp_path / "ssis").mkdir()
+    (tmp_path / "ssis" / "DailyETL.dtsx").write_bytes(_package(WWI_FLOWS, WWI_DW_SQL))
+    return str(tmp_path / "ssis")
+
+
+def test_a_database_whose_schemas_do_different_work_is_mapped_by_schema(capsys, wwi_like):
+    code, doc = run(capsys, "migrate-layers", "--dir", wwi_like, "--tables")
+    assert code == 0, doc
+    got = {d["database"]: (d["role"], d["layer"]) for d in doc["databases"]}
+    assert got == {"wwi": ("source", "source"), "wwi_dw.integration": ("landing", "bronze"),
+                   "wwi_dw.dimension": ("dimensional", "gold"), "wwi_dw.fact": ("dimensional", "gold")}
+    assert "whose schemas do different work" in " ".join(by_db(doc)["wwi_dw.integration"]["evidence"])
+    rows = {t["source"]: (t["layer"], t["target"]) for t in doc["tables"]}
+    assert rows["wwi_dw.integration.city_staging"] == ("bronze", "lh_bronze.integration.city_staging")
+    assert rows["wwi_dw.dimension.city"] == ("gold", "wh_gold.dimension.city")
+    # control tables in a schema that holds data go to meta: the run log, and the cutoff set from it
+    assert rows["wwi_dw.integration.lineage"] == ("meta", "meta.integration.lineage")
+    assert rows["wwi_dw.integration.etl cutoff"][0] == "meta"
+    dbt = {t["source"]: t.get("dbt", {}) for t in doc["tables"]}
+    assert dbt["wwi_dw.integration.city_staging"] == {"source": "source('wwi_dw_integration', 'city_staging')"}
+    assert dbt["wwi_dw.dimension.city"]["snapshot"] == "snapshots/gold/wwi_dw_dimension/city.sql"   # SCD type 2
+    # staging given its keys from the dimension does not lift staging to gold: it is said instead
+    (moved,) = kinds(doc, "updated_in_place")
+    assert moved["tables"] == ["wwi_dw.integration.sale_staging"] and "join to the dimensions" in moved["suggestion"]
+    assert not kinds(doc, "backwards")
+    assert {"wwi_dw.dbo.rowstocloseoff", "wwi_dw.dbo.o"}.isdisjoint(rows)            # a CTE and an alias
+
+
+def test_a_schema_can_be_mapped_and_a_database_decided_whole_stays_whole(capsys, wwi_like):
+    code, doc = run(capsys, "migrate-layers", "--dir", wwi_like, "--map", "wwi_dw.integration=silver")
+    assert code == 0 and by_db(doc)["wwi_dw.integration"]["layer"] == "silver"
+    assert by_db(doc)["wwi_dw.integration"]["mapped"] == "--map"
+    code, doc = run(capsys, "migrate-layers", "--dir", wwi_like, "--map", "wwi_dw=gold")
+    assert code == 0 and set(by_db(doc)) == {"wwi", "wwi_dw"}
+    code, toml = run(capsys, "migrate-layers", "--dir", wwi_like, "--format", "toml")
+    assert '"wwi_dw.integration" = "landing"' in toml
+
+
+@pytest.mark.parametrize("sql, reads, writes", [
+    # the alias in the UPDATE's own FROM, not the same alias inside its CTE
+    ("WITH x AS (SELECT c.Id FROM s.Staging AS c) UPDATE c SET c.a = 1 FROM d.Dim AS c JOIN x ON x.Id = c.Id",
+     {"s.staging"}, {"d.dim"}),
+    ("DELETE o FROM f.Sale AS o WHERE o.Id IN (SELECT Id FROM s.Staging)", {"s.staging"}, {"f.sale"}),
+    ("INSERT #c (Id) SELECT c.Id FROM a.Cities AS c", {"a.cities"}, set()),     # #c is not the alias c
+])
+def test_aliases_ctes_and_temp_tables_are_not_tables(sql, reads, writes):
+    from ssisbliss.ssis.deps import sql_tables
+    r, w, ok = sql_tables(sql)
+    assert ok and set(r) == reads and set(w) == writes

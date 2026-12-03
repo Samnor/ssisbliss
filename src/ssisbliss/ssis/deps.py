@@ -94,30 +94,50 @@ def sql_tables(sql: str) -> tuple[frozenset[str], frozenset[str], bool]:
     except Exception:   # noqa: BLE001 - any parser failure falls back to patterns
         return (*map(frozenset, _pattern_tables(sql)), False)
     reads, writes = set(), set()
+    scopes = (exp.Select, exp.Update, exp.Delete, exp.Merge, exp.Insert)
+
+    def scope(node):
+        node = node.parent
+        while node is not None and not isinstance(node, scopes):
+            node = node.parent
+        return node
+
     for tree in trees:
-        aliases = {t.alias.lower(): t for t in tree.find_all(exp.Table) if t.alias}
+        tables = list(tree.find_all(exp.Table))
+        aliases = {t.alias.lower(): t for t in tables if t.alias}
+        ctes = {c.alias_or_name.lower() for c in tree.find_all(exp.CTE)}
         targets, skip = set(), set()
 
-        def target(node):
+        def target(node, statement):
             node = node.this if isinstance(node, exp.Schema) else node
             if isinstance(node, exp.Table):
                 temp = isinstance(node.this, exp.Identifier) and node.this.args.get("temporary")
-                real = aliases.get(node.name.lower()) if not node.args.get("db") and not temp else None
+                real = None
+                if not node.args.get("db") and not temp:
+                    # UPDATE c ... FROM dbo.T AS c: the alias in the statement's own FROM, not one in a CTE of it
+                    own = [t for t in tables if t is not node and t.alias.lower() == node.name.lower()
+                           and scope(t) is statement]
+                    real = own[0] if own else aliases.get(node.name.lower())
                 targets.add(id(real if real is not None else node))
-                if real is not None:
+                if real is not None and real is not node:
                     skip.add(id(node))     # the alias itself is not a table
 
         for node in tree.walk():
             if type(node).__name__ in _WRITES or isinstance(node, exp.Into):
-                target(node.args.get("this"))
+                target(node.args.get("this"), node if isinstance(node, scopes) else scope(node))
             if isinstance(node, exp.TruncateTable):
                 for t in node.expressions:
-                    target(t)
+                    target(t, node)
+            if isinstance(node, exp.Delete):     # DELETE o FROM dbo.T AS o: o names the table the FROM has
+                for t in node.args.get("tables") or []:
+                    target(t, node)
             if type(node).__name__ == "Execute" and isinstance(node.args.get("this"), exp.Table):
                 skip.add(id(node.args["this"]))      # a stored procedure, not a table
-        for t in tree.find_all(exp.Table):
+        for t in tables:
             if id(t) in skip or isinstance(t.this, exp.Identifier) and t.this.args.get("temporary"):
                 continue
+            if not t.db and not t.catalog and t.name.lower() in ctes:
+                continue                             # a CTE of the statement, not a table
             name = table_name([t.catalog, t.db, t.name])
             if name:
                 (writes if id(t) in targets else reads).add(name)

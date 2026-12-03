@@ -186,7 +186,7 @@ def copies_of(packages: dict[str, Package], procedures: dict, roles: dict[str, s
     for key, p in packages.items():
         for w in layers.package_facts(key, p, procedures).writes:
             table = w.table.lower()
-            if roles.get(table.split(".")[0]) != "copy" or w.shape != "copy" or len(w.inputs) != 1:
+            if roles.get(layers.unit_of(table, roles)) != "copy" or w.shape != "copy" or len(w.inputs) != 1:
                 continue
             (src,) = w.inputs
             if src.lower().split(".", 1)[1] == table.split(".", 1)[1]:
@@ -256,6 +256,8 @@ class Resolver:
         d = row["dbt"]
         if "source" in d:
             db, schema, name = t.split(".")
+            named = re.match(r"source\('([^']+)'", str(d["source"]))      # a database, or database_schema
+            db = named.group(1) if named else db
             item, tschema = ((row.get("target") or "").split(".") + ["", ""])[:2]
             src = self.sources.setdefault(db, {"database": item, "schema": tschema or schema, "tables": {}})
             src["tables"][name] = self.ddl[t].name.split(".")[-1] if t in self.ddl else name
