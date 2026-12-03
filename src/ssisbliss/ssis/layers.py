@@ -93,8 +93,8 @@ def _projection_shape(select) -> str:
     aggregates = [a for p in select.expressions for a in p.find_all(exp.AggFunc)]
     if not columns_outside and all(isinstance(a, exp.Count) for a in aggregates) and not select.args.get("group"):
         return "log"                 # literals, dates, variables and counts: a log row
-    if select.args.get("group") or aggregates:
-        return "aggregate"
+    if select.args.get("group") or aggregates or any(p.find(exp.AggFunc) for p in select.find_all(exp.Pivot)):
+        return "aggregate"           # a PIVOT aggregates too
     source = select.args.get("from_") or select.args.get("from")      # the key's name differs between versions
     froms = list(source.find_all(exp.Table)) if source is not None else []
     plain = all(isinstance(p.unalias() if isinstance(p, exp.Alias) else p, (exp.Column, exp.Star))
@@ -147,19 +147,64 @@ _TEMP = re.compile(r"#\w+")
 _EXEC = re.compile(r"\bEXEC(?:UTE)?\s+(?:@\w+\s*=\s*)?(\[?[A-Za-z_][\w\]\[]*\]?(?:\s*\.\s*\[?[\w]+\]?){0,2})", re.I)
 
 
+_LEADING = re.compile(r"^\s*(?:(?:BEGIN|END)(?:\s+(?:TRY|CATCH|TRAN|TRANSACTION))?\b\s*)+", re.I)
+_TRAILING = re.compile(r"\s*\b(?:BEGIN|END)(?:\s+(?:TRY|CATCH|TRAN|TRANSACTION))?\s*$", re.I)
+
+
+def _unblock(piece: str) -> str:
+    """A statement without the BEGIN, END, TRY and CATCH around it; an END that closes a CASE stays."""
+    piece = _LEADING.sub("", piece.strip())
+    while True:
+        m = _TRAILING.search(piece)
+        if not m:
+            return piece.strip()
+        ends = len(re.findall(r"\bEND\b", piece, re.I))
+        if m.group(0).strip().upper() == "END" and ends <= len(re.findall(r"\bCASE\b", piece, re.I)):
+            return piece.strip()
+        piece = piece[:m.start()]
+
+
+_DYNAMIC = re.compile(r"\bEXEC(?:UTE)?\s+(?:sys\.|dbo\.)?sp_executesql\s+(@\w+|N?'(?:[^']|'')*')"
+                      r"((?:\s*,\s*(?:@\w+\s*=\s*)?(?:N?'(?:[^']|'')*'|[\w@.\-]+))*)", re.I)
+
+
+def _inline_dynamic(text: str) -> str:
+    """sp_executesql with SQL the text sets as a constant (N'...' itself, or a variable set to one): the SQL it
+    runs, with the parameters the call gives as literals put in. SQL built from pieces at run time stays hidden."""
+    def constant(arg: str) -> str | None:
+        if arg.startswith("@"):
+            m = re.search(rf"(?:DECLARE\s+{re.escape(arg)}\s+n?varchar\s*\([^)]*\)\s*=|SET\s+{re.escape(arg)}\s*=)"
+                          rf"\s*N?'((?:[^']|'')*)'\s*(?:;|$|\n)", text, re.I)
+            return m.group(1).replace("''", "'") if m else None
+        return arg.lstrip("Nn")[1:-1].replace("''", "'")
+
+    def run(m: re.Match) -> str:
+        sql = constant(m.group(1))
+        if sql is None:
+            return m.group(0)
+        args = re.findall(r"(@\w+)\s*=\s*(N?'(?:[^']|'')*'|[\w.\-]+)", m.group(2))
+        for name, value in args:
+            sql = re.sub(rf"{re.escape(name)}\b", value, sql)
+        return f"; {sql} ;"
+    return _DYNAMIC.sub(run, text)
+
+
 def _parse(sql: str) -> list:
     """The statements of a T-SQL text, parsed. When the whole text does not parse, each piece between
-    semicolons is parsed on its own and the pieces that still do not parse are left out (returned as text)."""
+    semicolons is parsed on its own, without the BEGIN/END, TRY and CATCH around it, and the pieces that still do
+    not parse are left out (returned as text). SQL run by sp_executesql is read where the text sets it."""
     import logging
     import sqlglot
     logging.getLogger("sqlglot").setLevel(logging.ERROR)     # "falling back to a Command" is not news here
-    text = re.sub(r"(?im)^\s*GO\s*$", ";", sql)
+    text = _inline_dynamic(re.sub(r"(?im)^\s*GO\s*$", ";", sql))
     try:
+        if re.search(r"\bBEGIN\s+(?:TRY|CATCH)\b", text, re.I):
+            raise ValueError("sqlglot reads BEGIN TRY ... as one command, which hides the statements in it")
         return [t for t in sqlglot.parse(text, dialect="tsql") if t is not None]
     except Exception:   # noqa: BLE001 - parse what can be parsed
         out = []
         for piece in text.split(";"):
-            piece = re.sub(r"(?i)^\s*(BEGIN|END)\b|\b(BEGIN|END)\s*$", "", piece.strip()).strip()
+            piece = _unblock(piece)
             if not piece:
                 continue
             try:
@@ -170,13 +215,15 @@ def _parse(sql: str) -> list:
 
 
 def flatten(trees: list) -> list:
-    """Statements, with those inside IF ... BEGIN ... END taken out of their block (IF NOT EXISTS (...) BEGIN
-    INSERT ... END loads a table once)."""
+    """Statements, with those inside IF ... BEGIN ... END and WHILE ... BEGIN ... END taken out of their block
+    (IF NOT EXISTS (...) BEGIN INSERT ... END loads a table once; a WHILE loop runs a cursor's rows)."""
     from sqlglot import exp
     out = []
     for t in trees:
         if isinstance(t, exp.IfBlock):
             out += flatten([t.args.get("true"), t.args.get("false")])
+        elif isinstance(t, exp.WhileBlock):
+            out += flatten([t.args.get("body")])
         elif isinstance(t, exp.Block):
             out += flatten(t.expressions)
         elif isinstance(t, (str, exp.Expression)):
@@ -190,6 +237,8 @@ def _sql_statements(sql: str) -> list[tuple[frozenset[str], frozenset[str], str 
     trees = flatten(_parse(sql))
     scd = _scd2_tables([t for t in trees if not isinstance(t, str)])
     temps: dict[str, frozenset[str]] = {}
+    shapes: dict[str, str] = {}              # a temp table filled by an aggregate makes what reads it one
+    fetched = _cursor_variables(sql)
     out = []
     for tree in trees:
         if isinstance(tree, str):            # did not parse: tables by pattern, shaped as a transformation
@@ -199,14 +248,44 @@ def _sql_statements(sql: str) -> list[tuple[frozenset[str], frozenset[str], str 
         text = tree.sql(dialect="tsql")
         shape = statement_shape(tree)
         r, w, _ = sql_tables(text)
-        r = r | frozenset(x for t in _TEMP.findall(text) for x in temps.get(t.lower(), ()))
+        if shape == "log" and fetched:
+            used = [v for v in re.findall(r"@\w+", text) if v.lower() in fetched]
+            if used:                         # a cursor's rows, inserted one at a time: shaped as its SELECT
+                r_cur, shape = fetched[used[0].lower()]
+                r = r | r_cur
+        read_temps = [t.lower() for t in _TEMP.findall(text)]
+        r = r | frozenset(x for t in read_temps for x in temps.get(t, ()))
+        if shape in ("copy", "transform") and any(shapes.get(t) == "aggregate" for t in read_temps):
+            shape = "aggregate"
         filled = [t.lower() for t in _TEMP.findall(text) if re.search(rf"\b(INTO|INSERT\s+INTO)\s+{re.escape(t)}\b",
                                                                        text, re.I)]
         for t in filled:
             temps[t] = temps.get(t, frozenset()) | r
+            if shape == "aggregate" or any(shapes.get(x) == "aggregate" for x in read_temps):
+                shapes[t] = "aggregate"
         if scd & w:
             shape = "scd"
         out.append((r, w, shape))
+    return out
+
+
+_CURSOR = re.compile(r"\bDECLARE\s+(\w+)\s+CURSOR\b.*?\bFOR\s+(SELECT\b.*?)(?=;|\bOPEN\b)", re.I | re.S)
+
+
+def _cursor_variables(sql: str) -> dict[str, tuple[frozenset[str], str]]:
+    """@variable -> (tables, shape) of the cursor whose rows FETCH puts in it."""
+    import sqlglot
+    out = {}
+    for name, select in _CURSOR.findall(sql):
+        try:
+            tree = sqlglot.parse_one(select, dialect="tsql")
+        except Exception:   # noqa: BLE001
+            continue
+        reads = sql_tables(select)[0]
+        for into in re.findall(rf"\bFETCH\s+(?:NEXT\s+)?FROM\s+{re.escape(name)}\s+INTO\s+(@\w+(?:\s*,\s*@\w+)*)",
+                               sql, re.I):
+            for v in re.findall(r"@\w+", into):
+                out[v.lower()] = (reads, _projection_shape(tree))
     return out
 
 

@@ -134,8 +134,22 @@ cut to the column's scale, because SSIS cuts them; T-SQL would round them. A Loo
 becomes a `left join`, and one that fails on them becomes a `join`. A Conditional Split output keeps the rows
 whose first true condition is its own, as in SSIS.
 
-What a Warehouse does not run is rewritten where the rewrite is sure: rows counted from system views come from
-`ssisbliss_rows()`, a macro of generated rows. Every model is then checked as `migrate-check` checks it. If a
+What a Warehouse does not run is rewritten where the rewrite gives the same rows (`tsqlrewrite.py`). Each
+rewrite has a condition, and when the condition does not hold, the model is a draft:
+
+| The procedure has | The model has | When |
+|---|---|---|
+| `WITH (NOLOCK)` or another table hint, `OPTION (...)` | nothing: they change locks and plans, not rows | always |
+| a recursive CTE | the CTE unrolled one level at a time, joined with `UNION ALL` | `OPTION (MAXRECURSION n)` gives a depth of 32 or less: SQL Server fails past it, so no row is lost |
+| a temp table made with `CREATE`, filled by `INSERT` and changed by `UPDATE` | one CTE per step. An `UPDATE` is a `CASE` per column, over a `LEFT JOIN` for its `FROM` | the joins match each row at most once |
+| an `UPDATE` of the loaded table after its `INSERT`, in the same procedure | the same, as a CTE after the load | the same |
+| a cursor that inserts one row per fetch, with a running sum | the cursor's SELECT as a CTE, and the sum as `SUM() OVER (ORDER BY ...)` | the cursor has `ORDER BY`, and the sum starts from a constant |
+| `STUFF((SELECT ', ' + x ... FOR XML PATH('')), 1, 2, '')` | `STRING_AGG(x, ', ') WITHIN GROUP (ORDER BY ...)` | the same text unless a value holds `&`, `<` or `>` |
+| `PIVOT` | a `CASE` per value with `GROUP BY` | always |
+| `sp_executesql` with SQL the procedure sets as a constant | that SQL, with the call's literal parameters put in | SQL built from pieces at run time is not read |
+| a variable | its value: a constant, or `{{ var('batch_id', 0) }}` for a batch id set from `SCOPE_IDENTITY()` | the procedure sets it |
+
+Rows counted from system views come from `ssisbliss_rows()`, a macro of generated rows. Every model is then checked as `migrate-check` checks it. If a
 Warehouse does not run something in a model, that model is a draft with a TODO. Anything the pages leave open
 is listed under `warehouse`. Tests come from what the old tables enforced: `not_null` and `unique` from NOT NULL
 columns, primary keys and MERGE keys. A Warehouse does not enforce keys.
@@ -401,6 +415,28 @@ each page's "Applies to" line, because the surface-area page does not name funct
   - **The mock is too clean to test the rules.** The rules are tested on their own cases. A harder mock estate,
     with procedures as they are really written, is what would test them end to end.
 
+**2026-12-03, a harder mock estate.** `mockestate.py --hard` adds a mart, MART_OPS, whose five procedures are
+written the way estates write them: a recursive account tree with `NOLOCK` and `MAXRECURSION`; a customer ranking
+with a batch id from `SCOPE_IDENTITY()`, `TRY/CATCH` logging to the error table, and a temp table built in steps
+and then updated; a cursor that writes a running total; a `PIVOT` with a list from `FOR XML PATH`; and
+`sp_executesql`. All 27 packages ran on real SSIS in the lab (`lab.py mock --hard`). The generated project gives
+the same rows as the answer key in all 36 tables on fabricsim. Learned:
+  - **The roles broke before the translation did.** In the first reading, the error log was a cleansing
+    database and MART_OPS was too. sqlglot reads `BEGIN TRY ... END TRY` as one opaque command, so the statements
+    inside were never seen. A `PIVOT` with `SUM`, or a temp table filled by an aggregate, was not read as an
+    aggregate. A `WHILE` loop's body was skipped. Each fix is small, but each one moved a whole database to
+    another layer. Get the roles right before you trust anything built on them.
+  - **Every rewrite needs a stated condition.** A recursive CTE can be unrolled only because `MAXRECURSION`
+    caps its depth: without that cap, the model stays a draft. `FOR XML PATH` becomes `STRING_AGG` only with
+    the note that `&`, `<` and `>` were escaped before. An `UPDATE` becomes a `CASE` over a `LEFT JOIN` only when
+    each row matches at most once. The condition goes in the model's NOTE, so a reviewer checks one sentence and
+    not the whole model.
+  - **A cursor's variables are not parameters.** `migrate-answer` marked the cursor's month and amount as
+    volatile, because nothing assigns them except `FETCH ... INTO`. It now follows `FETCH`. The real-SSIS run
+    and the mock runner's key are the same again, and comparing them is what caught it.
+  - **A batch id from `SCOPE_IDENTITY()` is a run id.** `migrate-answer` finds it as a volatile column, and the
+    model takes it as `{{ var('batch_id', 0) }}`.
+
 Next, and still without Fabric:
 - Spark SQL for dbt-fabricspark, where silver and gold are Lakehouses.
-- A harder mock estate: procedures with hints, cursors and `@@ROWCOUNT` logging, as estates write them.
+- `MERGE` with `OUTPUT` into an audit table, and procedures that call other procedures.

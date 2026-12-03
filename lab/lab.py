@@ -422,7 +422,7 @@ def cmd_mock(a) -> None:
     iid = instance_id()
     ctx = lab_context(None)
     work = Path(tempfile.mkdtemp())
-    base = m.build(work, m.LAB)
+    base = m.build(work, m.LAB_HARD if a.hard else m.LAB)
     for f in ("mock_run.py", "mock_build.cs"):
         shutil.copy(TOOLS_DIR / f, base / f)
     archive = shutil.make_archive(str(work / "mock-estate"), "zip", base)
@@ -431,7 +431,7 @@ def cmd_mock(a) -> None:
     aws("s3", "cp", archive, f"s3://{ctx['bucket']}/{keys['mock_key']}", parse=False)
     print(run_powershell(iid, (TOOLS_DIR / "mock-estate.ps1").read_text(), {**ctx, **keys}, timeout_s=a.timeout,
                          label="mock-estate"))
-    dest = LAB_DIR / "mock-answer.json"
+    dest = LAB_DIR / ("mock-hard-answer.json" if a.hard else "mock-answer.json")
     aws("s3", "cp", f"s3://{ctx['bucket']}/{keys['answer_key']}", str(dest), parse=False)
     answer = json.loads(dest.read_text(encoding="utf-8"))
     ok = sum(e["status"] == "succeeded" for e in answer["executions"])
@@ -444,7 +444,22 @@ def cmd_mock(a) -> None:
     differ = sorted(t for t in answer["tables"].keys() | theirs["tables"].keys()
                     if answer["tables"].get(t) != theirs["tables"].get(t))
     print("migrate-answer: " + ("the same tables, rows and volatile columns" if not differ else f"differs: {differ}"))
-    # the packages as SSIS saved them, one folder per project: what migrate-dbt is checked on
+    if not a.hard:
+        save_packages(work, ctx, keys)
+    # migrate-layers on the deployed projects must give the roles the estate was designed with
+    layers_file = work / "layers-catalog.json"
+    aws("s3", "cp", f"s3://{ctx['bucket']}/{keys['layers_key']}", str(layers_file), parse=False)
+    doc = json.loads(layers_file.read_text(encoding="utf-8-sig"))
+    got = {d["database"]: (d["role"], d["layer"]) for d in doc.get("databases", [])}
+    want = {m.LAB[k].lower(): v for k, v in (m.EXPECTED_HARD if a.hard else m.EXPECTED).items()}
+    wrong = {db: (got.get(db), v) for db, v in want.items() if got.get(db) != v}
+    print("migrate-layers on the catalog: " + ("every role as designed" if not wrong else f"differs: {wrong}")
+          + f"; {doc.get('summary', doc.get('error'))}")
+
+
+def save_packages(work: Path, ctx: dict, keys: dict) -> None:
+    """The packages as SSIS saved them, one folder per project: what migrate-dbt is checked on."""
+    import shutil
     import zipfile
     built = work / "ispac.zip"
     aws("s3", "cp", f"s3://{ctx['bucket']}/{keys['ispac_key']}", str(built), parse=False)
@@ -458,15 +473,6 @@ def cmd_mock(a) -> None:
                     if member.endswith((".dtsx", ".params", ".conmgr")) and "/" not in member:
                         (folder / member).write_bytes(scrub(ispac.read(member)))
     print(f"packages as SSIS saved them: {MOCK_PACKAGES} ({len(list(MOCK_PACKAGES.rglob('*.dtsx')))} .dtsx)")
-    # migrate-layers on the deployed projects must give the roles the estate was designed with
-    layers_file = work / "layers-catalog.json"
-    aws("s3", "cp", f"s3://{ctx['bucket']}/{keys['layers_key']}", str(layers_file), parse=False)
-    doc = json.loads(layers_file.read_text(encoding="utf-8-sig"))
-    got = {d["database"]: (d["role"], d["layer"]) for d in doc.get("databases", [])}
-    want = {m.LAB[k].lower(): v for k, v in m.EXPECTED.items()}
-    wrong = {db: (got.get(db), v) for db, v in want.items() if got.get(db) != v}
-    print("migrate-layers on the catalog: " + ("every role as designed" if not wrong else f"differs: {wrong}")
-          + f"; {doc.get('summary', doc.get('error'))}")
 
 
 def cmd_run(a) -> None:
@@ -565,7 +571,9 @@ def main() -> None:
     sub.add_parser("install-ide").set_defaults(fn=cmd_install_ide)
     s = sub.add_parser("verify"); s.add_argument("--only", nargs="*", help="run only these checks")
     s.set_defaults(fn=cmd_verify)
-    s = sub.add_parser("mock"); s.add_argument("--timeout", type=int, default=3600); s.set_defaults(fn=cmd_mock)
+    s = sub.add_parser("mock"); s.add_argument("--timeout", type=int, default=3600)
+    s.add_argument("--hard", action="store_true", help="the hard variant: hand-written procedures (mock-hard-answer.json)")
+    s.set_defaults(fn=cmd_mock)
     s = sub.add_parser("run"); s.add_argument("scripts", nargs="+")
     s.add_argument("--args", default="", help='arguments for .py scripts, e.g. --args="--observe 10"')
     s.add_argument("--timeout", type=int, default=7200); s.set_defaults(fn=cmd_run)

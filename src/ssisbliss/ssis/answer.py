@@ -8,7 +8,8 @@ datetime2(7)), so no driver rounds them. A table of more than LARGE rows is kept
 Columns whose values change from run to run are volatile: kept out of the rows and named, so a rerun or a
 migration is not counted as different for them. They are found in the estate itself:
   - a default constraint with the clock or NEWID() (LoggedAt DEFAULT SYSDATETIME());
-  - a load that sets the column from the clock, NEWID() or a variable (ValidFrom = @now, the SSIS StartTime).
+  - a load that sets the column from the clock, NEWID() or a variable (ValidFrom = @now, the SSIS StartTime);
+  - a variable set from SCOPE_IDENTITY() (a batch id: the key of the run's own row in a batch table).
 A table whose loads filter on the clock (WHERE YEAR(d) = YEAR(GETDATE())) is named too: its rows depend on the
 day it runs.
 """
@@ -27,14 +28,22 @@ _CLOCK = re.compile(r"\b(GETDATE|GETUTCDATE|SYSDATETIME|SYSUTCDATETIME|SYSDATETI
                     r"NEWSEQUENTIALID)\b|@\[System::(StartTime|ContainerStartTime|CreationDate|ExecutionInstanceGUID)\]",
                     re.I)
 _VARIABLE = re.compile(r"(?<![@\w])@\w+")
+# a key the run gives itself: the identity of a row it just inserted (a batch or run table)
+_RUN_ID = re.compile(r"\bSCOPE_IDENTITY\s*\(|@@IDENTITY\b|\bIDENT_CURRENT\s*\(", re.I)
 _TIMES = ("datetime", "datetime2", "smalldatetime", "time", "datetimeoffset")
 
 
 def _assigned(name: str, script: str) -> str | None:
-    """What a T-SQL variable is set to in the script (DECLARE @v type = x, SET @v = x, SELECT @v = x)."""
-    m = re.search(rf"(?:DECLARE\s+{re.escape(name)}\b[^=;\n]*?|SET\s+{re.escape(name)}\s*|SELECT\s+{re.escape(name)}\s*)"
-                  rf"=\s*([^;\n]+)", script, re.I)
-    return m.group(1).strip() if m else None
+    """What a T-SQL variable is first set to in the script (DECLARE @v type = x, SET @v = x, SELECT @v = x)."""
+    from .tsqlrewrite import assigned
+    found = assigned(name, script)
+    return found[0] if found else None
+
+
+def _fetched(name: str, script: str) -> bool:
+    """True when FETCH ... INTO sets the variable."""
+    return any(re.search(rf"{re.escape(name)}\b", into, re.I)
+               for into in re.findall(r"\bFETCH\b[^;]*?\bINTO\s+(@\w+(?:\s*,\s*@\w+)*)", script, re.I))
 
 
 def _why(text: str, script: str = "") -> str | None:
@@ -44,10 +53,12 @@ def _why(text: str, script: str = "") -> str | None:
     if m:
         return f"set from {m.group(0)}"
     for m in _VARIABLE.finditer(text):
+        if _fetched(m.group(0), script):
+            continue                         # a cursor's row: what the cursor's SELECT reads, not a parameter
         value = _assigned(m.group(0), script)
         if value is None:
             return f"set from {m.group(0)}, which the load does not set (a parameter): check"
-        if _CLOCK.search(value):
+        if _CLOCK.search(value) or _RUN_ID.search(value):
             return f"set from {m.group(0)} = {value}"
     return None
 

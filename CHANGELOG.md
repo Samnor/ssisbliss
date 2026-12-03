@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `ssisbliss migrate-dbt` translates hand-written procedures: table and query hints are left out; a recursive
+  CTE is unrolled to its `MAXRECURSION` depth; temp tables built with `CREATE`, `INSERT` and `UPDATE` become CTEs,
+  as does an `UPDATE` after the load; a cursor with a running sum becomes `SUM() OVER`; `FOR XML PATH` lists
+  become `STRING_AGG`; `PIVOT` becomes `CASE` with `GROUP BY`; and `sp_executesql` with constant SQL is read.
+  Each model names the condition its rewrite depends on.
+- `ssisbliss migrate-layers` reads statements inside `TRY/CATCH` and `WHILE`, and reads `PIVOT` as an aggregate.
+- `ssisbliss migrate-answer` finds a batch id set from `SCOPE_IDENTITY()` as volatile, and does not mark
+  variables set by a cursor's `FETCH` as volatile.
 - `ssisbliss migrate-check`: finds the T-SQL a Fabric Warehouse would not run. It checks a dbt project (as dbt
   compiled it, or its models with jinja taken out), the old estate's `.sql` files, or the SQL in its packages
   (`--dir`). Each finding has a status: `unsupported`, `preview` or `review`. It also says what to write instead,

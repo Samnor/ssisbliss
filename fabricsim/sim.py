@@ -252,12 +252,12 @@ def endpoint_sync(db_cur, path: Path, table: str) -> int:
     return len(rows)
 
 
-def cmd_load(delta: bool = False) -> None:
+def cmd_load(delta: bool = False, hard: bool = False) -> None:
     """The mock estate's source systems (as on premises), the Fabric items, and what the pipelines land in
     lh_bronze: each source table the old landing loads copied, and the price file."""
     sys.path.insert(0, str(ROOT / "climb"))
     import mockestate as m
-    names = m.LAB
+    names = m.LAB_HARD if hard else m.LAB
     work = Path(tempfile.mkdtemp())
     base = m.build(work, names)
     spec = json.loads((base / "spec.json").read_text(encoding="utf-8"))
@@ -334,5 +334,5 @@ if __name__ == "__main__":
         os.execve(sys.executable, [sys.executable, *sys.argv], {**os.environ, **missing})
     if len(sys.argv) < 2 or sys.argv[1] not in ("up", "down", "env", "sql", "load"):
         sys.exit(__doc__)
-    {"up": cmd_up, "down": cmd_down, "env": cmd_env, "load": lambda: cmd_load("--delta" in sys.argv),
+    {"up": cmd_up, "down": cmd_down, "env": cmd_env, "load": lambda: cmd_load("--delta" in sys.argv, "--hard" in sys.argv),
      "sql": lambda: cmd_sql(sys.argv[2])}[sys.argv[1]]()

@@ -344,8 +344,13 @@ class Renderer:
         return True
 
     def rewrite(self, tree):
-        """Types become the Warehouse's."""
+        """Types become the Warehouse's; hints go; FOR XML PATH lists and PIVOT become what a Warehouse runs."""
         from sqlglot import exp
+
+        from . import tsqlrewrite as rw
+        rw.drop_hints(tree, self.model.notes)
+        rw.string_agg(tree, self.model.notes)
+        rw.unpivot_pivot(tree, self.model.notes)
         for dt in list(tree.find_all(exp.DataType)):
             if not dt.this or dt.find_ancestor(exp.DataType) is not None:
                 continue
@@ -416,8 +421,11 @@ def _leftmost(query):
 
 
 def _insert_parts(load: Load, r: Renderer, table: Table | None) -> tuple[list[tuple[str, str]], str, list[str]]:
-    """(CTEs, the SELECT, its columns) of an INSERT ... SELECT or SELECT ... INTO, with temp tables as CTEs."""
+    """(CTEs, the SELECT, its columns) of an INSERT ... SELECT or SELECT ... INTO, with temp tables as CTEs, a
+    cursor's rows as one SELECT, recursive CTEs unrolled and variables put in."""
     from sqlglot import exp
+
+    from . import tsqlrewrite as rw
     tree = load.tree
     if isinstance(tree, exp.Select):                   # SELECT ... INTO the table
         query = tree.copy()
@@ -425,6 +433,14 @@ def _insert_parts(load: Load, r: Renderer, table: Table | None) -> tuple[list[tu
         cols = [p.alias_or_name for p in query.expressions]
     else:
         query = tree.expression.copy() if tree.expression is not None else None
+        if isinstance(query, exp.Values):
+            fed = rw.cursor_select(rw.script(load.text), tree, r.model.notes)
+            if fed is not None:
+                cursor, body = fed
+                ctes = _temp_ctes(cursor, load, r)
+                r.ctes.add("cursor_rows")
+                ctes.append(("cursor_rows", r.sql(cursor)))
+                return ctes, r.sql(body), [p.alias_or_name for p in body.expressions]
         if query is None or isinstance(query, (exp.Values, exp.Tuple)):
             raise _Unfinished("an INSERT of VALUES: a seed, or a model of literals")
         schema = tree.this
@@ -441,23 +457,37 @@ def _insert_parts(load: Load, r: Renderer, table: Table | None) -> tuple[list[tu
                                   for p, c in zip(first.expressions, cols, strict=True)])
     elif cols:
         raise _Unfinished(f"the INSERT names {len(cols)} columns and the SELECT gives {len(first.expressions)}")
+    rw.inline_variables(query, rw.script(load.text), r.model.notes, r._placeholder)
     ctes = _temp_ctes(query, load, r)
     key = "with_" if "with_" in query.arg_types else "with"
     own = query.args.get(key)
     if own is not None:
+        depth = rw.maxrecursion(tree)
         r.ctes |= {c.alias_or_name.lower() for c in own.expressions}
         for c in own.expressions:
-            ctes.append((c.alias_or_name, r.sql(c.this)))
+            if rw.is_recursive(c):
+                levels = rw.unroll(c, depth, r.model.notes)
+                r.ctes |= {n.lower() for n, _ in levels}
+                ctes += [(n, r.sql(t)) for n, t in levels]
+            else:
+                ctes.append((c.alias_or_name, r.sql(c.this)))
         query.set(key, None)
     return ctes, r.sql(query), cols or [p.alias_or_name for p in first.expressions]
 
 
-def _temp_ctes(query, load: Load, r: Renderer, seen: set[str] | None = None) -> list[tuple[str, str]]:
-    """A CTE for each temp table the query reads, from the statement in the same SQL that fills it."""
+def _temp_ctes(query, load: Load, r: Renderer, seen: set[str] | None = None, before: int | None = None
+               ) -> list[tuple[str, str]]:
+    """A CTE for each temp table the query reads, from the statements in the same SQL that fill it before the
+    query runs: a SELECT ... INTO or an INSERT, then each UPDATE of it as a CTE of its own."""
     from sqlglot import exp
+
+    from . import tsqlrewrite as rw
     seen = seen if seen is not None else set()
+    if before is None:
+        before = next((i for i, s in enumerate(load.text) if s is load.tree), len(load.text))
+    text = rw.script(load.text)
     out = []
-    for tbl in query.find_all(exp.Table):
+    for tbl in list(query.find_all(exp.Table)):
         if not (tbl.this.args.get("temporary") if isinstance(tbl.this, exp.Identifier) else False) \
                 and not tbl.name.startswith("#"):
             continue
@@ -465,27 +495,69 @@ def _temp_ctes(query, load: Load, r: Renderer, seen: set[str] | None = None) -> 
         if name in seen:
             continue
         seen.add(name)
-        fill = None
-        for s in load.text:
-            if isinstance(s, exp.Select) and s.args.get("into") is not None and \
-                    s.args["into"].find(exp.Table).name.lstrip("#").lower() == name:
+        steps = [(i, s) for i, s in enumerate(load.text[:before]) if not isinstance(s, str) and _fills(s, name)]
+        created = next((s for _, s in steps if isinstance(s, exp.Create)), None)
+        columns = [c.name for c in created.this.expressions if isinstance(c, exp.ColumnDef)] \
+            if created is not None and isinstance(created.this, exp.Schema) else None
+        steps = [(i, s) for i, s in steps if not isinstance(s, exp.Create)]
+        if not steps or isinstance(steps[0][1], exp.Update):
+            raise _Unfinished(f"reads the temp table #{name}, filled somewhere this SQL does not show")
+        names = [f"tmp_{name}_{k}" for k in range(1, len(steps))] + [f"tmp_{name}"]
+        prev = None
+        for (i, s), cte in zip(steps, names, strict=True):
+            if isinstance(s, exp.Update):
+                fill = rw.fold_update(s, prev, columns, {name: prev, f"#{name}": prev}, r.model.notes)
+            elif isinstance(s, exp.Select):
                 fill = s.copy()
                 fill.set("into", None)
-            elif isinstance(s, exp.Insert) and s.this.find(exp.Table) is not None and \
-                    s.this.find(exp.Table).name.lstrip("#").lower() == name:
+                columns = [p.alias_or_name for p in fill.expressions]
+            else:
                 fill = s.expression.copy()
-            if fill is not None:
-                break
-        if fill is None:
-            raise _Unfinished(f"reads the temp table #{name}, filled somewhere this SQL does not show")
-        out += _temp_ctes(fill, load, r, seen)
-        out.append((f"tmp_{name}", r.sql(fill)))
+                listed = [c.name for c in s.this.expressions] if isinstance(s.this, exp.Schema) else None
+                fill = _fill_columns(fill, listed, columns, created)
+                columns = columns or [p.alias_or_name for p in _leftmost(fill).expressions]
+            rw.inline_variables(fill, text, r.model.notes, r._placeholder)
+            out += _temp_ctes(fill, load, r, seen, before=i)
+            r.ctes.add(cte)
+            out.append((cte, r.sql(fill)))
+            prev = cte
     r.ctes |= {f"tmp_{n}" for n in seen}
     return out
 
 
-class _Unfinished(Exception):
-    pass
+def _fills(s, name: str) -> bool:
+    """True when the statement creates, fills or updates the temp table #name."""
+    from sqlglot import exp
+
+    from . import tsqlrewrite as rw
+    if isinstance(s, exp.Select) and s.args.get("into") is not None:
+        return s.args["into"].find(exp.Table).name.lstrip("#").lower() == name
+    if isinstance(s, (exp.Insert, exp.Create)) and s.this is not None and s.this.find(exp.Table) is not None:
+        return s.this.find(exp.Table).name.lstrip("#").lower() == name and \
+            (not isinstance(s, exp.Create) or (s.args.get("kind") or "").upper() == "TABLE")
+    if isinstance(s, exp.Update):
+        return rw.updated_table(s).lstrip("#").lower() == name
+    return False
+
+
+def _fill_columns(fill, listed: list[str] | None, columns: list[str] | None, created):
+    """An INSERT's SELECT as the temp table's rows: its columns named, those it leaves out NULL of their type."""
+    from sqlglot import exp
+    first = _leftmost(fill)
+    if listed and len(listed) == len(first.expressions):
+        first.set("expressions", [exp.alias_(p.unalias() if isinstance(p, exp.Alias) else p, c)
+                                  for p, c in zip(first.expressions, listed, strict=True)])
+    if columns and listed and created is not None:
+        types = {c.name.lower(): c.args.get("kind") for c in created.this.expressions if isinstance(c, exp.ColumnDef)}
+        given = {c.lower() for c in listed}
+        parts = {p.alias_or_name.lower(): p for p in first.expressions}
+        first.set("expressions", [parts[c.lower()] if c.lower() in given else
+                                  exp.alias_(exp.Cast(this=exp.Null(), to=types[c.lower()].copy()), c)
+                                  for c in columns])
+    return fill
+
+
+from .tsqlrewrite import Unfinished as _Unfinished  # noqa: E402 - one exception for both modules
 
 
 def _key_pairs(cond, target_alias: str) -> list[tuple[str, str]]:
@@ -1034,8 +1106,15 @@ def _translate(m: Model, loads: list[Load], resolve: Resolver, table: Table | No
         models.append(snap)
         m.path = f"models/{target['folder']}/{m.name}.sql"
         return
-    if updates:
-        raise _Unfinished(f"{updates[0].where} updates the table after it is loaded: fold the UPDATE into the model")
+    after = []                               # UPDATEs that follow the INSERT in the same SQL: folded in below
+    for u in updates:
+        ins = next((i for i in inserts if i.text is u.text), None)
+        pos = {id(x): k for k, x in enumerate(u.text)}
+        if ins is None or pos.get(id(u.tree), -1) < pos.get(id(ins.tree), 0):
+            raise _Unfinished(f"{u.where} updates the table after another package loads it: fold the UPDATE into "
+                              f"the model")
+        after.append(u)
+    writes = [w for w in writes if w not in after]
     merges = [w for w in writes if isinstance(w.tree, exp.Merge)]
     if merges:
         if len(writes) > 1:
@@ -1071,7 +1150,14 @@ def _translate(m: Model, loads: list[Load], resolve: Resolver, table: Table | No
     if len(writes) > 1:
         m.notes.append(f"{len(writes)} loads write the table: their rows are put together with UNION ALL")
         all_ctes.append(("loaded", "\nunion all\n".join(f"select * from {p}" for p in parts)))
-    m.sql = _with(all_ctes) + _select(_projection(columns or [], table, False, m), "loaded")
+    last = "loaded"
+    for k, u in enumerate(after, 1):
+        from . import tsqlrewrite as rw
+        r = Renderer(resolve, m, u.db, ctes={n for n, _ in all_ctes})
+        m.notes.append(f"{u.where} updates the rows after the INSERT: the UPDATE is folded in as a CASE")
+        all_ctes.append((f"updated_{k}", r.sql(rw.fold_update(u.tree, last, columns or [], {}, m.notes))))
+        last = f"updated_{k}"
+    m.sql = _with(all_ctes) + _select(_projection(columns or [], table, False, m), last)
 
 
 def _config(m: Model) -> str:

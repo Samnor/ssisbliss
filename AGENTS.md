@@ -22,7 +22,7 @@ there are no import cycles.
 | A package's contents | `model.py`: `Package.parse(data, project)` is the one reader of a .dtsx: `connections` (with `database`), `walk()`, `every_task`, a task's `components`. `ProjectInfo` holds the values from outside a package. Use these, do not parse the XML again |
 | What reads the model | `outline.py`, `lint.py`, `design.py` (design rules), `columns.py` (data flow columns), `deps.py`, `sqlsites.py` |
 | Lint's vocabulary | `findings.py`: `RULES` and `Finding` |
-| Migration to Fabric | `layers.py` (roles, layers, the dbt plan), `dbtgen.py` (the dbt project: loads translated), `ssisexpr.py` (SSIS expressions and SQL Server types as a Fabric Warehouse has them), `warehouse.py` (T-SQL a Warehouse would not run, each rule with its Learn page), `answer.py` (an answer key from a test run, with its volatile columns), `verify.py` (a migrated estate against an answer key) |
+| Migration to Fabric | `layers.py` (roles, layers, the dbt plan), `dbtgen.py` (the dbt project: loads translated), `tsqlrewrite.py` (hand-written T-SQL as one SELECT: hints, recursive CTEs, temp tables, UPDATEs, cursors, PIVOT, FOR XML, variables; each rewrite with its condition), `ssisexpr.py` (SSIS expressions and SQL Server types as a Fabric Warehouse has them), `warehouse.py` (T-SQL a Warehouse would not run, each rule with its Learn page), `answer.py` (an answer key from a test run, with its volatile columns), `verify.py` (a migrated estate against an answer key) |
 | Servers | `catalog.py`: the `Catalog` protocol and `SqlCatalog`. `fake.py`: `FakeCatalog`, behind `fake://` servers and in tests. `deploy.py`: plans and applies against a `Catalog` |
 
 ## Recipes

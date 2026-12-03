@@ -23,6 +23,11 @@ Twelve databases, more layers than a medallion:
   ETL, AUDIT        load log, watermarks, error log from OnError event handlers
 
 `RENAMED` gives the same estate under names that do not say what anything is. The seed data is deterministic.
+
+The hard variant (`HARD`, `LAB_HARD`: names with "hard") adds what hand-written ETL procedures are made of, in a
+thirteenth database, MART_OPS, and an account tree landed from the ERP: a recursive CTE, NOLOCK, a batch id
+from SCOPE_IDENTITY(), TRY/CATCH, a temp table filled in steps with UPDATE, an UPDATE after the load, @@ROWCOUNT
+logging, a cursor with a running total, PIVOT, FOR XML PATH and sp_executesql.
 """
 from __future__ import annotations
 
@@ -36,29 +41,62 @@ from estatecases import _cm, _file_cm, _id
 
 DEFAULT = {"ERP": "SRC_ERP", "CRM": "SRC_CRM", "LND": "LANDING", "STG": "STAGE", "ODS": "ODS", "DW": "DW",
            "MS": "MART_SALES", "MF": "MART_FINANCE", "ARC": "DW_ARCHIVE", "OUT": "OUTBOUND", "ETL": "ETL",
-           "AUD": "AUDIT", "DimCustomer": "DimCustomer", "DimProduct": "DimProduct", "DimDate": "DimDate",
+           "AUD": "AUDIT", "OPS": "MART_OPS", "DimCustomer": "DimCustomer", "DimProduct": "DimProduct", "DimDate": "DimDate",
            "FactSales": "FactSales", "FactGL": "FactGL"}
 
 RENAMED = {"ERP": "AFFAR", "CRM": "KUNDREG", "LND": "INLAS", "STG": "MELLAN", "ODS": "TVATT", "DW": "KARNA",
            "MS": "KARNA_FORSALJNING", "MF": "KARNA_EKONOMI", "ARC": "KARNA_HISTORIK", "OUT": "UTLAMNING",
-           "ETL": "STYR", "AUD": "KVAL", "DimCustomer": "Kund", "DimProduct": "Artikel", "DimDate": "Kalender",
+           "ETL": "STYR", "AUD": "KVAL", "OPS": "KARNA_DRIFT", "DimCustomer": "Kund", "DimProduct": "Artikel", "DimDate": "Kalender",
            "FactSales": "Forsaljning", "FactGL": "Huvudbok"}
 
 # role and Fabric layer per database (by the DEFAULT keys), once the procedures are read (--sql)
-DATABASES = ("ERP", "CRM", "LND", "STG", "ODS", "DW", "MS", "MF", "ARC", "OUT", "ETL", "AUD")
+DATABASES = ("ERP", "CRM", "LND", "STG", "ODS", "DW", "MS", "MF", "ARC", "OUT", "ETL", "AUD", "OPS")
 # In the AWS lab, next to the lab's own estate (which has an AUDIT and an OUTBOUND of its own).
 LAB = {k: f"MOCK_{v}" if k in DATABASES else v for k, v in DEFAULT.items()}
+HARD = {**DEFAULT, "hard": "1"}
+LAB_HARD = {**LAB, "hard": "1"}
 
 EXPECTED = {"ERP": ("source", "source"), "CRM": ("source", "source"), "LND": ("landing", "bronze"),
             "STG": ("copy", "bronze"), "ODS": ("cleansing", "silver"), "DW": ("dimensional", "gold"),
             "MS": ("mart", "gold"), "MF": ("mart", "gold"), "ARC": ("archive", "archive"),
             "OUT": ("export", "serving"), "ETL": ("control", "meta"), "AUD": ("control", "meta")}
+EXPECTED_HARD = {**EXPECTED, "OPS": ("mart", "gold")}
 
 
 # ----------------------------------------------------------------------------------------- tables --
 
 def tables(n: dict[str, str]) -> dict[str, dict[str, list[str]]]:
     """database -> table (schema.name) -> column definitions."""
+    out = _tables(n)
+    if n.get("hard"):
+        for db, tbls in _hard_tables(n).items():
+            out.setdefault(db, {}).update(tbls)
+    return out
+
+
+def _hard_tables(n: dict[str, str]) -> dict[str, dict[str, list[str]]]:
+    account = ["AccountNo varchar(10) NOT NULL PRIMARY KEY", "ParentAccountNo varchar(10) NULL",
+               "Name nvarchar(100) NOT NULL"]
+    return {
+        n["ERP"]: {"dbo.Account": account},
+        n["LND"]: {"dbo.Account": account},
+        n["ETL"]: {"dbo.Batch": ["BatchId int IDENTITY(1,1) NOT NULL PRIMARY KEY", "Package nvarchar(200) NOT NULL",
+                                 "StartedAt datetime2(3) NOT NULL DEFAULT SYSDATETIME()"]},
+        n["OPS"]: {"dbo.AccountTree": ["AccountNo varchar(10) NOT NULL PRIMARY KEY", "ParentAccountNo varchar(10) NULL",
+                                       "Level int NOT NULL", "Path varchar(200) NOT NULL", "TopAccount varchar(10) NOT NULL"],
+                   "dbo.CustomerRank": ["CustomerKey int NOT NULL", "CustomerNo varchar(20) NOT NULL",
+                                        "Amount decimal(38,4) NOT NULL", "Orders int NOT NULL", "Rnk int NOT NULL",
+                                        "Tier varchar(10) NOT NULL", "BatchId int NOT NULL"],
+                   "dbo.MonthlyTotals": ["YearMonth char(7) NOT NULL PRIMARY KEY", "Amount decimal(38,4) NOT NULL",
+                                         "RunningAmount decimal(38,4) NOT NULL"],
+                   "dbo.CategoryQuarter": ["Category nvarchar(50) NOT NULL", "Q1 decimal(38,4) NOT NULL",
+                                           "Q2 decimal(38,4) NOT NULL", "Q3 decimal(38,4) NOT NULL",
+                                           "Q4 decimal(38,4) NOT NULL", "Skus varchar(400) NULL"],
+                   "dbo.SalesSnapshot": ["YearMonth char(7) NOT NULL", "Amount decimal(38,4) NOT NULL"]},
+    }
+
+
+def _tables(n: dict[str, str]) -> dict[str, dict[str, list[str]]]:
     customer_src = ["CustomerId int NOT NULL PRIMARY KEY", "CustomerNo varchar(20) NOT NULL", "Name nvarchar(100) NOT NULL",
                     "City nvarchar(50) NULL", "CountryCode char(2) NULL", "Email varchar(200) NULL",
                     "CreatedAt datetime NOT NULL", "ModifiedAt datetime NOT NULL"]
@@ -144,6 +182,107 @@ def _cols(defs: list[str]) -> list[str]:
 
 def procedures(n: dict[str, str]) -> dict[str, dict[str, str]]:
     """database -> procedure (schema.name) -> CREATE PROCEDURE text."""
+    out = _procedures(n)
+    if n.get("hard"):
+        for db, procs in _hard_procedures(n).items():
+            out.setdefault(db, {}).update(procs)
+    return out
+
+
+def _hard_procedures(n: dict[str, str]) -> dict[str, dict[str, str]]:
+    """As estates write them: each is what a migration meets in hand-written ETL."""
+    LND, DW, ETL, AUD = n["LND"], n["DW"], n["ETL"], n["AUD"]
+    DC, DD, FS = n["DimCustomer"], n["DimDate"], n["FactSales"]
+    return {n["OPS"]: {
+        # a recursive CTE over a hierarchy, read WITH (NOLOCK), its row count logged from @@ROWCOUNT
+        "dbo.usp_Load_AccountTree": f"""CREATE PROCEDURE dbo.usp_Load_AccountTree
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @rows int;
+    TRUNCATE TABLE dbo.AccountTree;
+    WITH tree AS (
+        SELECT a.AccountNo, a.ParentAccountNo, 1 AS Level, CAST(a.AccountNo AS varchar(200)) AS Path,
+               a.AccountNo AS TopAccount
+        FROM {LND}.dbo.Account a WITH (NOLOCK)
+        WHERE a.ParentAccountNo IS NULL
+        UNION ALL
+        SELECT c.AccountNo, c.ParentAccountNo, t.Level + 1, CAST(t.Path + '/' + c.AccountNo AS varchar(200)),
+               t.TopAccount
+        FROM {LND}.dbo.Account c WITH (NOLOCK)
+        JOIN tree t ON t.AccountNo = c.ParentAccountNo
+    )
+    INSERT INTO dbo.AccountTree (AccountNo, ParentAccountNo, Level, Path, TopAccount)
+    SELECT AccountNo, ParentAccountNo, Level, Path, TopAccount FROM tree
+    OPTION (MAXRECURSION 10);
+    SET @rows = @@ROWCOUNT;
+    INSERT INTO {ETL}.dbo.LoadLog (Package, RowsLoaded) VALUES (N'Ops_AccountTree', @rows);
+END
+""",
+        # a batch id from SCOPE_IDENTITY(), TRY/CATCH, a temp table built in steps, an UPDATE after the load
+        "dbo.usp_Load_CustomerRank": f"""CREATE PROCEDURE dbo.usp_Load_CustomerRank
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+    DECLARE @batch int, @rows int;
+    INSERT INTO {ETL}.dbo.Batch (Package) VALUES (N'Ops_CustomerRank');
+    SET @batch = SCOPE_IDENTITY();
+    BEGIN TRY
+        SELECT f.CustomerKey, SUM(f.Amount) AS Amount, COUNT(DISTINCT f.OrderId) AS Orders
+        INTO #s
+        FROM {DW}.dbo.{FS} f WITH (NOLOCK)
+        GROUP BY f.CustomerKey;
+        CREATE TABLE #r (CustomerKey int NOT NULL, Amount decimal(38,4) NOT NULL, Orders int NOT NULL,
+                         Rnk int NULL, Tier varchar(10) NULL);
+        INSERT INTO #r (CustomerKey, Amount, Orders) SELECT CustomerKey, Amount, Orders FROM #s;
+        UPDATE r SET r.Rnk = x.Rnk
+        FROM #r r JOIN (SELECT CustomerKey, RANK() OVER (ORDER BY Amount DESC) AS Rnk FROM #r) x
+          ON x.CustomerKey = r.CustomerKey;
+        UPDATE #r SET Tier = CASE WHEN Rnk <= 3 THEN 'Gold' WHEN Rnk <= 10 THEN 'Silver' ELSE 'Bronze' END;
+        TRUNCATE TABLE dbo.CustomerRank;
+        INSERT INTO dbo.CustomerRank (CustomerKey, CustomerNo, Amount, Orders, Rnk, Tier, BatchId)
+        SELECT r.CustomerKey, ISNULL(d.CustomerNo, 'UNKNOWN'), r.Amount, r.Orders, r.Rnk, r.Tier, @batch
+        FROM #r r
+        LEFT JOIN {DW}.dbo.{DC} d WITH (NOLOCK) ON d.CustomerKey = r.CustomerKey AND d.IsCurrent = 1;
+        SET @rows = @@ROWCOUNT;
+        UPDATE dbo.CustomerRank SET Tier = 'Unknown' WHERE CustomerKey = -1;
+        INSERT INTO {ETL}.dbo.LoadLog (Package, RowsLoaded) VALUES (N'Ops_CustomerRank', @rows);
+    END TRY
+    BEGIN CATCH
+        INSERT INTO {AUD}.dbo.ErrorLog (Package, Message) VALUES (N'Ops_CustomerRank', ERROR_MESSAGE());
+        THROW;
+    END CATCH
+END
+""",
+        # a cursor that keeps a running total, a row at a time
+        "dbo.usp_Load_MonthlyTotals": f"""CREATE PROCEDURE dbo.usp_Load_MonthlyTotals
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @ym char(7), @amount decimal(38,4), @running decimal(38,4) = 0;
+    TRUNCATE TABLE dbo.MonthlyTotals;
+    DECLARE months CURSOR LOCAL FAST_FORWARD FOR
+        SELECT d.YearMonth, SUM(f.Amount)
+        FROM {DW}.dbo.{FS} f JOIN {DW}.dbo.{DD} d ON d.DateKey = f.DateKey
+        GROUP BY d.YearMonth
+        ORDER BY d.YearMonth;
+    OPEN months;
+    FETCH NEXT FROM months INTO @ym, @amount;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        SET @running = @running + @amount;
+        INSERT INTO dbo.MonthlyTotals (YearMonth, Amount, RunningAmount) VALUES (@ym, @amount, @running);
+        FETCH NEXT FROM months INTO @ym, @amount;
+    END
+    CLOSE months;
+    DEALLOCATE months;
+END
+""",
+    }}
+
+
+def _procedures(n: dict[str, str]) -> dict[str, dict[str, str]]:
     ERP, STG, ODS, DW, ETL = n["ERP"], n["STG"], n["ODS"], n["DW"], n["ETL"]
     dc = n["DimCustomer"]
     return {
@@ -201,6 +340,41 @@ SRC, DST = "Microsoft.OLEDBSource", "Microsoft.OLEDBDestination"
 
 
 def packages(n: dict[str, str]) -> dict[str, dict[str, dict]]:
+    """project (= its database) -> package -> {"tasks": [...], "on_error": bool}. See _packages."""
+    out = _packages(n)
+    if n.get("hard"):
+        LND, ERP, OPS, MS = n["LND"], n["ERP"], n["OPS"], n["MS"]
+        DW, DP, DD, FS = n["DW"], n["DimProduct"], n["DimDate"], n["FactSales"]
+        cols = "AccountNo, ParentAccountNo, Name"
+        out[LND]["Load_Account"] = {"tasks": [("sql", LND, "TRUNCATE TABLE dbo.Account"),
+                                              ("sql", LND, f"INSERT INTO dbo.Account ({cols}) SELECT {cols} "
+                                                           f"FROM {ERP}.dbo.Account")]}
+        out[OPS] = {
+            "Ops_AccountTree": {"tasks": [("sql", OPS, "EXEC dbo.usp_Load_AccountTree")], "on_error": True},
+            "Ops_CustomerRank": {"tasks": [("sql", OPS, "EXEC dbo.usp_Load_CustomerRank")]},
+            "Ops_MonthlyTotals": {"tasks": [("sql", OPS, "EXEC dbo.usp_Load_MonthlyTotals")]},
+            # PIVOT, and a list of SKUs put together with FOR XML PATH
+            "Ops_CategoryQuarter": {"tasks": [
+                ("sql", OPS, "TRUNCATE TABLE dbo.CategoryQuarter"),
+                ("sql", OPS, f"INSERT INTO dbo.CategoryQuarter (Category, Q1, Q2, Q3, Q4, Skus) "
+                             f"SELECT pv.Category, ISNULL(pv.[1], 0), ISNULL(pv.[2], 0), ISNULL(pv.[3], 0), ISNULL(pv.[4], 0), "
+                             f"STUFF((SELECT ',' + p2.Sku FROM {DW}.dbo.{DP} p2 WHERE p2.Category = pv.Category "
+                             f"ORDER BY p2.Sku FOR XML PATH('')), 1, 1, '') "
+                             f"FROM (SELECT p.Category, DATEPART(quarter, d.Date) AS Q, f.Amount "
+                             f"FROM {DW}.dbo.{FS} f JOIN {DW}.dbo.{DP} p ON p.ProductKey = f.ProductKey "
+                             f"JOIN {DW}.dbo.{DD} d ON d.DateKey = f.DateKey) s "
+                             f"PIVOT (SUM(Amount) FOR Q IN ([1], [2], [3], [4])) pv")]},
+            # SQL in a string, run with sp_executesql
+            "Ops_Snapshot": {"tasks": [
+                ("sql", OPS, "TRUNCATE TABLE dbo.SalesSnapshot"),
+                ("sql", OPS, f"DECLARE @sql nvarchar(max) = N'INSERT INTO dbo.SalesSnapshot (YearMonth, Amount) "
+                             f"SELECT YearMonth, Amount FROM {MS}.dbo.SalesByMonth WHERE YearMonth <= @upto'; "
+                             f"EXEC sp_executesql @sql, N'@upto char(7)', @upto = '2026-06'")]},
+        }
+    return out
+
+
+def _packages(n: dict[str, str]) -> dict[str, dict[str, dict]]:
     """project (= its database) -> package -> {"tasks": [...], "on_error": bool}.
 
     Tasks: ("sql", DB, statement), ("expr", DB, expression) for SQL built at run time, ("flow", [components]),
@@ -388,6 +562,19 @@ def _q(v) -> str:
 
 
 def seed(n: dict[str, str]) -> dict[str, dict[str, list[tuple]]]:
+    out = _seed(n)
+    if n.get("hard"):
+        # two trees: the result accounts the GL posts to (4010 without the GL's trailing space), and a balance tree
+        out[n["ERP"]]["dbo.Account"] = [
+            ("1000", None, "Resultat"), ("3000", "1000", "Intäkter"), ("3010", "3000", "Försäljning varor"),
+            ("3011", "3000", "Försäljning tjänster"), ("4000", "1000", "Kostnader"), ("4010", "4000", "Inköp"),
+            ("5000", "4000", "Personal"), ("5010", "5000", "Löner"), ("6000", "4000", "Övrigt"),
+            ("6110", "6000", "Kontorsmaterial"), ("7000", "1000", "Avskrivningar"),
+            ("9000", None, "Balans"), ("9100", "9000", "Tillgångar"), ("9110", "9100", "Kassa")]
+    return out
+
+
+def _seed(n: dict[str, str]) -> dict[str, dict[str, list[tuple]]]:
     """database -> table -> rows (in the order of the table's columns), deterministic, with the edge cases
     migrations break on: trailing spaces, case, åäö, NULL against empty strings, unknown keys, rejected rows,
     tiny decimals, 7-digit fractional seconds."""
@@ -673,11 +860,15 @@ def spec_json(names: dict[str, str] = DEFAULT) -> dict:
             # columns set from the clock when a load runs: left out of an answer key
             "volatile": {f"{names['ETL']}.dbo.LoadLog": ["LoggedAt"], f"{names['AUD']}.dbo.ErrorLog": ["LoggedAt"],
                          f"{names['AUD']}.dbo.RowCounts": ["CountedAt"],
-                         f"{names['DW']}.dbo.{names['DimCustomer']}": ["ValidFrom", "ValidTo"]}}
+                         f"{names['DW']}.dbo.{names['DimCustomer']}": ["ValidFrom", "ValidTo"],
+                         **({f"{names['ETL']}.dbo.Batch": ["StartedAt"], f"{names['OPS']}.dbo.CustomerRank": ["BatchId"]}
+                            if names.get("hard") else {})}}
 
 
 if __name__ == "__main__":
     import sys
     names = RENAMED if "--renamed" in sys.argv else LAB if "--lab" in sys.argv else DEFAULT
+    if "--hard" in sys.argv:
+        names = {**names, "hard": "1"}
     out = build(Path(next((a for a in sys.argv[1:] if not a.startswith("--")), ".")), names)
     print(out)

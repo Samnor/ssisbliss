@@ -44,6 +44,19 @@ uv run ssisbliss migrate-dbt --dir /tmp/estate/mock/ssis --sql /tmp/estate/mock/
 (cd /tmp/estate-dbt && DBT_PROFILES_DIR=. "$OLDPWD/fabricsim/.venv/bin/dbt" build --target fabricsim)
 ```
 
+The hard estate (`--hard`) adds MART_OPS, whose procedures use hints, a recursive CTE, a cursor, `TRY/CATCH`, a batch
+id, `PIVOT`, `FOR XML PATH` and `sp_executesql`. It has its own answer key and no hand-written translation:
+
+```bash
+uv run python fabricsim/sim.py load --hard
+uv run python climb/mockestate.py /tmp/hard --lab --hard
+uv run ssisbliss migrate-dbt --dir /tmp/hard/mock/ssis --sql /tmp/hard/mock/sql --map MOCK_DW_ARCHIVE=gold/history \
+    --out /tmp/hard-dbt --name mock_hard
+(cd /tmp/hard-dbt && DBT_PROFILES_DIR=. "$OLDPWD/fabricsim/.venv/bin/dbt" build --target fabricsim)
+uv run ssisbliss migrate-verify --answer lab/mock-hard-answer.json --dir /tmp/hard/mock/ssis --sql /tmp/hard/mock/sql \
+    --map MOCK_DW_ARCHIVE=gold/history --target 127.0.0.1,14333 --target-user sa --trust-server-certificate
+```
+
 `lab/mock-answer.json` is the answer key: every table the old packages wrote, from running them on real SSIS
 (`lab/lab.py mock`). `dbt_mock/` is the estate translated to dbt by hand. It is the reference a generated
 translation will be measured against.
