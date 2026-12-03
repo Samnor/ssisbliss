@@ -13,6 +13,7 @@
   and rows from system views are rewritten. Tests come from NOT NULL columns and keys. A model that could not be
   finished is a draft, with TODOs. On fabricsim, the mock estate's generated project gives the answer key's rows
   in all 30 tables.
+- `fabricsim/sim.py load --delta` lands bronze through real Delta tables (delta-rs), with the types a Copy activity writes, and reads them back as the SQL analytics endpoint types them.
 - `migrate-layers` reads loads inside `IF ... BEGIN ... END` (a load that runs once, such as a date dimension).
   Before, they were left out of the map.
 

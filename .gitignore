@@ -18,3 +18,4 @@ climb/runs/
 /fabricsim/dbt_mock/logs/
 /fabricsim/dbt_mock/dbt_packages/
 /fabricsim/dbt_mock/.user.yml
+/fabricsim/.lake/

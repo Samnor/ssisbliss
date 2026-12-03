@@ -6,13 +6,12 @@ sides: the old source systems, as on premises, and the Fabric items, one databas
 
 | Database | Stands in for | Built by |
 |---|---|---|
-| `lh_bronze` | a Lakehouse's SQL analytics endpoint | `sim.py load`, as pipelines would: strings `varchar(8000)`, times `datetime2(6)` |
+| `lh_bronze` | a Lakehouse's SQL analytics endpoint | `sim.py load`, as pipelines would: strings `varchar(8000)`, times `datetime2(6)`. With `--delta`, each table is first written as a Delta table in `fabricsim/.lake/lh_bronze/Tables/dbo/` with the types a Copy activity gives, and the endpoint reads it back with the types it gives Delta |
 | `wh_silver`, `wh_gold` | Warehouses | dbt Core with dbt-sqlserver, standing in for dbt-fabric |
 | `meta` | the SQL database for pipeline control tables | (not needed by the mock: dbt replaces them) |
 
 It shows the collation (case-sensitive comparisons and names), the types the items take, and whether the
-translated loads give the rows the old ones gave. It cannot show Fabric's engine: distributed execution, Delta
-files, V-Order, or T-SQL that SQL Server accepts and a Warehouse refuses (keep to the surface in
+translated loads give the rows the old ones gave. It cannot show Fabric's engine: distributed execution, V-Order, or T-SQL that SQL Server accepts and a Warehouse refuses (keep to the surface in
 `docs/fabric-migration.md`).
 
 ## Run it on the mock estate
@@ -24,6 +23,8 @@ development and test, not for production).
 ```bash
 uv run python fabricsim/sim.py up        # the container on 127.0.0.1,14333; the sa password goes to fabricsim/.local.json
 uv run python fabricsim/sim.py load      # source systems, the Fabric items, bronze landed, the archive loaded once
+# or bronze through Delta files, as a Copy activity writes them and the SQL endpoint reads them:
+# uv run --with deltalake --with pyarrow python fabricsim/sim.py load --delta
 uv venv fabricsim/.venv --python 3.12 && uv pip install --python fabricsim/.venv/bin/python -r fabricsim/requirements.txt
 eval "$(uv run python fabricsim/sim.py env)"
 (cd fabricsim/dbt_mock && DBT_PROFILES_DIR=. ../.venv/bin/dbt build)

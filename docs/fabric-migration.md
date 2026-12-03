@@ -292,6 +292,18 @@ found all 30 tables the same as the answer key, as the hand-written translation 
     decimals in data flows, follow staging copies to what they copy, name tables as they are, and replace
     `FORMAT` and system views. What is left for a person is in each model's NOTE lines.
 
+**2026-12-03, bronze through Delta.** `sim.py load --delta` writes each bronze table as a Delta table with
+delta-rs, with the types a Copy activity gives:
+- strings as `string`, `tinyint` as `short` (Delta's byte is signed)
+- `money` as `decimal(19,4)`
+- every date and time with a time of day as a UTC `timestamp` in microseconds
+
+The simulated SQL endpoint then reads the tables back as `varchar(8000)`, `datetime2(6)` and the other endpoint
+types. The generated project built on that bronze as it did before, and all 30 tables were the same as the answer
+key. A `datetime` that passes through Delta is kept to the millisecond. A `datetime2(7)` loses its seventh digit
+there, not in the Warehouse. The chain from SQL Server through Delta to the endpoint changes no value that the
+loads above it read.
+
 Next, and still without Fabric:
 - The mock's packages as SSIS saves them: `lab/lab.py mock` keeps the built `.ispac` files, so `migrate-dbt`
   reads lineage ids and column mappings from real packages, not only from the mock's files.
