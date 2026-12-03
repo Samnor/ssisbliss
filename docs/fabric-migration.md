@@ -112,6 +112,31 @@ ssisbliss migrate-layers --dir /tmp/estate/mock/ssis --sql /tmp/estate/mock/sql
 In the AWS lab, `python lab/lab.py mock` builds the same estate on SQL Server 2019 and runs its packages on real SSIS.
 It writes the answer key, `lab/mock-answer.json`, and checks the roles read back from the catalog.
 
+## Verifying a migration: `ssisbliss migrate-verify`
+
+```bash
+ssisbliss migrate-verify --answer lab/mock-answer.json --dir path/to/ssis --sql path/to/database-project \
+    --target 127.0.0.1,14333 --target-user sa --trust-server-certificate
+```
+
+`--answer` is what the old loads wrote, as JSON: every table, with its columns, types and rows. `lab/lab.py mock`
+writes one by running the packages on real SSIS. The mapping comes from the estate, as `migrate-layers --tables`
+gives it. `--target` is a server where each Fabric item is a database (`fabricsim/`), with the password in
+`SSISBLISS_SQL_PASSWORD`. Each table gets a status:
+
+| Status | Meaning |
+|---|---|
+| `same` | the same rows, compared as data: 12.5000 equals 12.5, a `datetime` is compared to the millisecond |
+| `same_at_microseconds` | the same, except the seventh fractional digit of a `datetime2(7)`, which Fabric does not keep |
+| `differs` | rows differ: `columns_differ` names the columns, `examples` puts rows side by side |
+| `missing` | the Fabric item has no such table |
+| `replaced` | a control table that dbt's run results and incremental models replace |
+| `not_migrated` | the mapping gives it no Fabric table (an archive, an export) |
+
+Surrogate keys, the IDENTITY columns of the database project (`--sql`), are compared through the row they stand
+for. The Fabric items are also checked for types, collations and default constraints that Fabric does not take
+(`findings`).
+
 ## What we are learning
 
 The aim is a set of capabilities that make the translation and verification of a future migration faster.
@@ -125,6 +150,8 @@ Each entry records what a step taught us and what it means for the next one.
 | Layer skips and backwards reads | the medallion exceptions are known and decided up front, not found in testing | built |
 | Control tables apart from data | the meta store and pipeline parameters are designed from the estate | built |
 | An answer key from real SSIS | a migrated load is checked against what the old one wrote, row by row, without the old server | built: `lab/mock-answer.json` from `lab.py mock` |
+| Fabric without Fabric | the translated loads run and are checked on a laptop: collation, types, row by row | built: `fabricsim/` with dbt-sqlserver; `migrate-verify` |
+| Comparing as data, not as types | surrogate keys, the seventh digit and `datetime` rounding are not reported as wrong, so what is reported is wrong | built: `migrate-verify` |
 | Loads in stored procedures, event handlers and temp tables | estates that load through procedures are mapped from the code that runs, not only from the package | built: `--sql` follows `EXEC` into the database project |
 | Archive versus source system | a database written by no package looks the same either way in the files | open: needs the server (`is_read_only`) |
 | A dbt plan per table (source, model, snapshot, materialization) | the dbt project's skeleton and its materializations are decided from the loads, not table by table | built: SCD becomes a snapshot, MERGE and watermarks incremental, copies views |
@@ -193,14 +220,34 @@ Learned so far:
     themselves. Derived Column expressions refer to columns by lineage ID. A Script task cannot be built without
     VSTA, so in the lab it is kept but disabled.
 
+- **2026-12-03.** The loop is closed without Fabric. In `fabricsim/`, a SQL Server container stands in for the
+  Fabric items, with their collation and the types a Lakehouse gives. A dbt project translates the mock estate by
+  hand, and `migrate-verify` compares every table with the answer key from real SSIS. On the first run, 23 of 30
+  tables were the same. The rest showed what a migration gets wrong:
+  - **SSIS cuts, T-SQL rounds.** A decimal(38,7) written to a decimal(19,4) column by the SSIS load lost its last
+    digits (75.5062620 became 75.5062). `CAST` in the dbt model rounded it (75.5063), and so 156 order lines and
+    every sum above them differed. The model now truncates with `round(x, 4, 1)`. Only a comparison with real
+    SSIS output finds this: both versions look right.
+  - **Surrogate keys must be compared through what they stand for.** SSIS numbers customers with IDENTITY, and
+    dbt numbers them another way. `migrate-verify` takes the IDENTITY columns from the database project and
+    compares each key, in the dimension and in the facts, as the dimension row it points at.
+  - **What the type change does is expected, not wrong.** A `datetime2(7)` keeps six digits in Fabric:
+    `same_at_microseconds`. A `datetime` is kept in 1/300 seconds, so `.183` and the `.183333` a copy reads are the
+    same instant, compared to the millisecond.
+  - **Names are case-sensitive in the items.** With Fabric's collation, `lh_bronze.dbo.customer` does not find
+    `Customer`. The dbt sources name each table as it is (`identifier`).
+  - **Some of the old SQL does not move.** The date dimension read `sys.all_objects`, which a Warehouse query
+    cannot read, and used `FORMAT`. The model uses `VALUES` and `CONVERT` styles.
+
+  After these changes, all 30 tables are the same, two of them to the microsecond.
+
 Next, and still without Fabric:
-- Simulate the Fabric targets without Fabric: a Warehouse as SQL Server with a `Latin1_General_100_BIN2_UTF8`
-  collation and dbt-sqlserver, a Lakehouse as Spark with Delta (or DuckDB). The seed data's edge cases show where
-  results differ (case, trailing spaces, precision).
+- A Lakehouse with real Delta (Spark, or DuckDB with delta) for dbt-fabricspark, where silver and gold are
+  Lakehouses.
 - A dbt scaffold from the mapping: `sources.yml` for bronze, model and snapshot files with the packages' SQL
   translated (T-SQL for dbt-fabric, Spark SQL for dbt-fabricspark), and tests from what SSIS enforces (lookups
   become relationships tests, MERGE keys unique tests).
-- Then the per-table checks the mapping enables: data types for Delta and Warehouse, and T-SQL that the
-  Warehouse does not support.
-- Then verification: the lab runs the SSIS packages as the answer key, and the migrated loads are compared
-  with them row by row.
+  The scaffold's output is measured with `migrate-verify` against the same answer key, and compared with
+  `fabricsim/dbt_mock`.
+- T-SQL that the Warehouse does not support, found in the translated models before they run: the simulator
+  accepts what SQL Server accepts.

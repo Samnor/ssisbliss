@@ -1,0 +1,23 @@
+# The mock estate (climb/mockestate.py) translated to dbt by hand: the reference a generated translation is
+# measured against. Layout and names follow `ssisbliss migrate-layers --tables` for the estate.
+name: mock_estate
+version: "1.0"
+profile: fabricsim
+model-paths: ["models"]
+snapshot-paths: ["snapshots"]
+macro-paths: ["macros"]
+
+models:
+  mock_estate:
+    +materialized: table
+    silver:
+      +database: wh_silver
+      +schema: dbo
+    gold:
+      +database: wh_gold
+      mock_dw:
+        +schema: dbo
+      mock_mart_sales:
+        +schema: mock_mart_sales
+      mock_mart_finance:
+        +schema: mock_mart_finance

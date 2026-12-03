@@ -31,6 +31,12 @@
   is recognized, and a watermark moved forward with `SELECT MAX(..)` is a log write. Copy collisions between two
   databases are one finding, not one per table, and copies that are dropped need no dbt model. A mock estate
   (`climb/mockestate.py`: 12 databases, 34 packages, a database project and seed data) checks all of it.
+- `ssisbliss migrate-verify`: checks a migrated estate's Fabric tables against an answer key of what the old
+  loads wrote, row by row and as data. Surrogate keys (IDENTITY columns in the database project) are compared
+  through the rows they stand for. A `datetime2(7)` that kept six digits is `same_at_microseconds`. The Fabric
+  items are checked for types, collations and default constraints that Fabric does not take. `fabricsim/` runs the
+  Fabric items locally in a SQL Server container, with dbt-sqlserver standing in for dbt-fabric, and has the mock
+  estate translated to dbt.
 - `migrate-layers --env/--server --folder F` reads only the projects in that catalog folder. Before this, `--folder`
   was accepted and ignored.
 - `ssisbliss deps PACKAGE`: how packages connect, from one. The packages it depends on and that depend on

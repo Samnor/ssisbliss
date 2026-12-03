@@ -1,0 +1,17 @@
+# The local Fabric stand-in (fabricsim/sim.py up): eval "$(python fabricsim/sim.py env)" first.
+fabricsim:
+  target: sim
+  outputs:
+    sim:
+      type: sqlserver
+      backend: mssql-python
+      driver: "ODBC Driver 18 for SQL Server"
+      server: 127.0.0.1
+      port: "{{ env_var('FABRICSIM_PORT', '14333') | int }}"
+      database: wh_silver
+      schema: dbo
+      user: sa
+      password: "{{ env_var('FABRICSIM_PASSWORD') }}"
+      encrypt: true
+      trust_cert: true
+      threads: 4

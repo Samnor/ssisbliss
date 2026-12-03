@@ -1,0 +1,4 @@
+# dbt Core with dbt-sqlserver standing in for dbt-fabric; mssql-python is Microsoft's driver (no ODBC setup).
+dbt-core==1.12.8
+dbt-sqlserver==1.12.3
+mssql-python==1.19.0

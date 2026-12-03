@@ -9,3 +9,12 @@ climb/runs/
 
 # Local only: sensitive test data and the privacy denylist (docs/private-data.md)
 /private/
+
+# fabricsim: the local password, ODBC settings, dbt output
+/fabricsim/.local.json
+/fabricsim/.odbc/
+/fabricsim/.venv/
+/fabricsim/dbt_mock/target/
+/fabricsim/dbt_mock/logs/
+/fabricsim/dbt_mock/dbt_packages/
+/fabricsim/dbt_mock/.user.yml

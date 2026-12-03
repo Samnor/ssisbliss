@@ -1,6 +1,7 @@
 """Migration to Microsoft Fabric: how the estate's databases map onto a medallion architecture."""
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 
 from ..ispac import Ispac
@@ -54,7 +55,7 @@ def read_estate(a) -> tuple[dict[str, Package], str]:
         raise ValueError(f"no .dtsx files in {', '.join(map(str, roots))} or the folders below: give --dir with the "
                          f"folder that holds the SSIS projects, or --env for the deployed projects")
     labels = [_label(f) for f in folders]
-    for folder, label in zip(folders, labels):
+    for folder, label in zip(folders, labels, strict=True):
         if labels.count(label) > 1:
             label = f"{folder.resolve().parent.name}/{label}"
         info = ProjectInfo.from_folder(folder, label)
@@ -139,3 +140,89 @@ def cmd_migrate_layers(a) -> Reply:
         nxt.append("ssisbliss " + shlex.join([*a.invocation.argv, "--format", "toml"]))
     return reply({"summary": doc.pop("summary"), "source": source, **doc,
                   **({"note": "; ".join(notes)} if notes else {}), **({"next": nxt} if nxt else {})})
+
+
+def _estate_map(a) -> tuple[dict, dict[str, set[str]]]:
+    """The estate's table mapping (migrate-layers --tables) and its surrogate keys, from --dir and --sql."""
+    from .. import layers, verify
+    settings = settings_from(a)
+    packages, _ = read_estate(a)
+    dirs = [Path(d) for d in a.sql]
+    for d in dirs:
+        if not d.is_dir():
+            raise ValueError(f"--sql {d}: not a folder")
+    procedures = {k: v for d in dirs for k, v in layers.read_procedures(d).items()} if dirs else None
+    doc = layers.layer_map(packages, settings, with_tables=True, procedures=procedures)
+    return doc, verify.identity_columns(*dirs)
+
+
+def cmd_migrate_verify(a) -> Reply:
+    """The Fabric items' tables against an answer key of what the old loads wrote, row by row."""
+    import json
+
+    from ...sql import connection_string
+    from .. import verify
+    key_file = Path(a.answer)
+    if not key_file.exists():
+        raise ValueError(f"--answer {a.answer}: no such file (lab/lab.py mock writes one from a run on real SSIS)")
+    answer = json.loads(key_file.read_text(encoding="utf-8"))
+    if "tables" not in answer:
+        raise ValueError(f"--answer {a.answer}: not an answer key (it has no \"tables\")")
+    doc, identities = _estate_map(a)
+    mapping = {t["source"]: {"target": t["target"], "layer": t["layer"]} for t in doc["tables"]}
+    wanted = {m["target"] for m in mapping.values() if m["target"]}
+    items = sorted({t.split(".")[0] for t in wanted})
+
+    import pyodbc
+    try:
+        conn = pyodbc.connect(connection_string(a.target, a.target_user, a.trust_server_certificate,
+                                                database="master", app="ssisbliss-verify"), autocommit=True)
+    except pyodbc.Error as e:
+        raise ValueError(f"--target {a.target}: cannot connect ({e.args[-1] if e.args else e})") from e
+    cur = conn.cursor()
+    present = {r[0] for r in cur.execute("SELECT name FROM sys.databases").fetchall()}
+    columns, defaults, found = [], [], {}
+    for item in items:
+        if item not in present:
+            continue
+        rows = cur.execute(f"SELECT c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, c.DATETIME_PRECISION, "
+                           f"c.COLLATION_NAME FROM [{item}].INFORMATION_SCHEMA.COLUMNS c "
+                           f"JOIN [{item}].INFORMATION_SCHEMA.TABLES t ON t.TABLE_SCHEMA = c.TABLE_SCHEMA "
+                           f"AND t.TABLE_NAME = c.TABLE_NAME AND t.TABLE_TYPE = 'BASE TABLE' "
+                           f"ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION").fetchall()
+        for schema, table, col, typ, prec, coll in rows:
+            columns.append({"item": item, "table": f"{schema}.{table}", "column": col, "type": typ,
+                            "precision": prec, "collation": coll})
+            found.setdefault(f"{item}.{schema}.{table}".lower(), (schema, table, []))[2].append(col)
+        defaults += [{"item": item, "table": f"{s}.{t}", "column": c} for s, t, c in cur.execute(
+            f"SELECT s.name, o.name, c.name FROM [{item}].sys.default_constraints d "
+            f"JOIN [{item}].sys.columns c ON c.object_id = d.parent_object_id AND c.column_id = d.parent_column_id "
+            f"JOIN [{item}].sys.objects o ON o.object_id = d.parent_object_id "
+            f"JOIN [{item}].sys.schemas s ON s.schema_id = o.schema_id").fetchall()]
+    targets: dict[str, dict | None] = {}
+    for t in wanted:
+        hit = found.get(t.lower())
+        if hit is None:
+            targets[t] = None
+            continue
+        schema, table, cols = hit
+        item = t.split(".")[0]
+        data = cur.execute(f"SELECT {', '.join(f'[{c}]' for c in cols)} FROM [{item}].[{schema}].[{table}]").fetchall()
+        targets[t] = {"columns": cols, "rows": [list(r) for r in data]}
+    result = verify.compare(answer["tables"], mapping, targets, identities)
+    findings = verify.fabric_findings([c for c in columns if f"{c['item']}.{c['table']}".lower() in wanted],
+                                      [d for d in defaults if f"{d['item']}.{d['table']}".lower() in wanted])
+    counts = Counter(r["status"] for r in result["tables"])
+    compared = sum(counts[s] for s in ("same", "same_at_microseconds", "differs"))
+    summary = (f"{counts['same'] + counts['same_at_microseconds']} of {compared} tables the old loads wrote hold the "
+               f"same rows in Fabric ({counts['same_at_microseconds']} only to the microsecond), {counts['differs']} "
+               f"differ, {counts['missing']} missing; {counts['replaced']} control tables replaced, "
+               f"{counts['not_migrated']} not migrated; {len(findings)} findings on Fabric types")
+    nxt = []
+    if counts["differs"]:
+        first = next(r for r in result["tables"] if r["status"] == "differs")
+        nxt.append(f"look at {first['target']} against {first['source']}: columns {', '.join(first.get('columns_differ', []) or first.get('missing_columns', []))}")
+    return reply({"summary": summary, "verdict": "same" if not counts["differs"] and not counts["missing"] else "differs",
+                  "answer": {"file": str(key_file), "run_at": answer.get("run_at"), "server": answer.get("server")},
+                  "target": a.target, "surrogates": result["surrogates"], "tables": result["tables"],
+                  "findings": findings, **({"next": nxt} if nxt else {})})

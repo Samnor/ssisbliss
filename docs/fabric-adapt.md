@@ -13,7 +13,7 @@ gold. Follow it in order. Every step is read-only towards the estate's servers.
   install the guard once: `python scripts/privacy_check.py --install-hooks` (see [private-data.md](private-data.md)).
 - **Your choices live in a config file, not in code.** The `[migration]` section of `ssisbliss.toml` holds
   everything that is particular to one estate. Change code only for a pattern that is not particular to one
-  estate (step 6).
+  estate (step 7).
 - **The mapping is a proposal.** Every role comes with its evidence. The people who know the estate decide,
   and the config records what they decided.
 
@@ -137,7 +137,15 @@ The dbt-specific findings are `dbt_name_collision` (model names are unique acros
 `needs_landing` (dbt reads only what is in Fabric, so a silver or gold load that reads a source system needs
 that table landed in bronze first).
 
-## 6. When the evidence is wrong for a pattern, not just for one database
+## 6. Verify a translation
+
+To check translated loads without Fabric, see [fabricsim/README.md](../fabricsim/README.md). It runs Fabric's
+items as databases in a local SQL Server, runs the dbt project there, and uses `ssisbliss migrate-verify` to
+compare every table with an answer key of what the old loads wrote. For your own estate, the answer key is a
+copy of what the old packages wrote in a test run, in the format of `lab/mock-answer.json` (`contents()` in
+`lab/tools/mock_run.py` shows how to read it from a server). Use synthetic or masked data only.
+
+## 7. When the evidence is wrong for a pattern, not just for one database
 
 First override it in the config (`[migration.roles]`). If the same pattern will recur in other estates, teach
 the tool:

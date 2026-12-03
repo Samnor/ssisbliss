@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""A local stand-in for a Fabric workspace, for checking a migrated estate without Fabric.
+
+One SQL Server 2022 container (Developer Edition) plays both sides:
+  - the old estate's source systems, as they are on premises (the server's own collation);
+  - the Fabric items, one database each, with Fabric's collation Latin1_General_100_BIN2_UTF8:
+      lh_bronze  a Lakehouse's SQL analytics endpoint: what pipelines land, with the types Delta gives
+                 (strings varchar(8000), timestamps datetime2(6))
+      wh_silver, wh_gold   Warehouses, built by dbt (dbt-sqlserver standing in for dbt-fabric)
+      meta       the SQL database for pipeline control tables
+
+What it cannot show: Fabric's engine (distributed execution, Delta files, V-Order). What it does show: the
+collation (case-sensitive comparisons, sort order), the types a Lakehouse and a Warehouse take, and whether the
+translated loads give the rows the old ones gave (ssisbliss migrate-verify, against an answer key).
+
+    python fabricsim/sim.py up          start the container (accepts the SQL Server Developer EULA)
+    python fabricsim/sim.py load        the mock estate's sources, and pipelines landing them in lh_bronze
+    python fabricsim/sim.py env         shell exports for dbt and ssisbliss (eval "$(python fabricsim/sim.py env)")
+    python fabricsim/sim.py sql "Q"     run T-SQL
+    python fabricsim/sim.py down        remove the container
+
+The sa password is generated on first use and kept in fabricsim/.local.json (gitignored)."""
+from __future__ import annotations
+
+import csv
+import io
+import json
+import os
+import secrets
+import shutil
+import string
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+LOCAL = HERE / ".local.json"
+CONTAINER = "ssisbliss-fabricsim"
+IMAGE = "mcr.microsoft.com/mssql/server:2022-latest"
+PORT = int(os.environ.get("FABRICSIM_PORT", "14333"))
+FABRIC = "Latin1_General_100_BIN2_UTF8"
+ITEMS = ("lh_bronze", "wh_silver", "wh_gold", "meta")
+
+
+def settings() -> dict:
+    if LOCAL.exists():
+        return json.loads(LOCAL.read_text())
+    alphabet = string.ascii_letters + string.digits
+    s = {"password": "Sim-" + "".join(secrets.choice(alphabet) for _ in range(20)) + "9a!"}
+    LOCAL.write_text(json.dumps(s))
+    LOCAL.chmod(0o600)
+    return s
+
+
+def odbc_env() -> dict[str, str]:
+    """ODBC settings for a Homebrew that is not at /opt/homebrew: an odbcinst.ini naming the driver where it is."""
+    env = {}
+    try:
+        prefix = Path(subprocess.run(["brew", "--prefix"], capture_output=True, text=True, check=True).stdout.strip())
+    except (OSError, subprocess.CalledProcessError):
+        return env
+    lib = next(iter(sorted(prefix.glob("lib/libmsodbcsql.18*.dylib"))), None)
+    if lib is None:
+        return env
+    ini = HERE / ".odbc" / "odbcinst.ini"
+    ini.parent.mkdir(exist_ok=True)
+    ini.write_text(f"[ODBC Driver 18 for SQL Server]\nDescription=Microsoft ODBC Driver 18 for SQL Server\nDriver={lib}\n")
+    env["ODBCSYSINI"] = str(ini.parent)
+    if prefix != Path("/opt/homebrew"):
+        # unixODBC for pyodbc, OpenSSL for the driver's TLS (it dlopens by path, so only DYLD_LIBRARY_PATH reaches it)
+        env["DYLD_LIBRARY_PATH"] = ":".join(str(prefix / "opt" / x / "lib") for x in ("unixodbc", "openssl@3"))
+    return env
+
+
+def connect(db: str = "master"):
+    import pyodbc
+    return pyodbc.connect(f"DRIVER={{ODBC Driver 18 for SQL Server}};SERVER=127.0.0.1,{PORT};DATABASE={db};UID=sa;"
+                          f"PWD={settings()['password']};TrustServerCertificate=yes;APP=ssisbliss-fabricsim",
+                          autocommit=True)
+
+
+def batch(cur, sql: str) -> None:
+    cur.execute(sql)
+    while cur.nextset():
+        pass
+
+
+# ------------------------------------------------------------------------------------- container --
+
+def cmd_up() -> None:
+    running = subprocess.run(["docker", "ps", "-a", "--filter", f"name=^{CONTAINER}$", "--format", "{{.Status}}"],
+                             capture_output=True, text=True, check=True).stdout.strip()
+    if running.startswith("Up"):
+        print(f"{CONTAINER} is running on 127.0.0.1,{PORT}")
+        return
+    if running:
+        subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
+    else:
+        subprocess.run(["docker", "run", "-d", "--name", CONTAINER, "--platform", "linux/amd64",
+                        "-e", "ACCEPT_EULA=Y", "-e", "MSSQL_PID=Developer",
+                        "-e", f"MSSQL_SA_PASSWORD={settings()['password']}",
+                        "-p", f"127.0.0.1:{PORT}:1433", IMAGE], check=True, capture_output=True)
+    for _ in range(90):
+        try:
+            connect().cursor().execute("SELECT 1").fetchone()
+            print(f"{CONTAINER} is up on 127.0.0.1,{PORT}")
+            return
+        except Exception:   # noqa: BLE001 - not ready yet
+            time.sleep(2)
+    sys.exit(f"{CONTAINER} did not answer on 127.0.0.1,{PORT}: docker logs {CONTAINER}")
+
+
+def cmd_down() -> None:
+    subprocess.run(["docker", "rm", "-f", CONTAINER], check=False)
+
+
+def cmd_env() -> None:
+    env = {**odbc_env(), "FABRICSIM_SERVER": f"127.0.0.1,{PORT}", "FABRICSIM_PORT": str(PORT),
+           "FABRICSIM_PASSWORD": settings()["password"], "SSISBLISS_SQL_PASSWORD": settings()["password"]}
+    print("\n".join(f"export {k}='{v}'" for k, v in env.items()))
+
+
+def cmd_sql(query: str) -> None:
+    cur = connect().cursor()
+    cur.execute(query)
+    while True:
+        if cur.description:
+            print("\t".join(c[0] for c in cur.description))
+            for row in cur.fetchall():
+                print("\t".join("NULL" if v is None else str(v) for v in row))
+        if not cur.nextset():
+            break
+
+
+# ---------------------------------------------------------------------------- the estate, landed --
+
+def lakehouse_type(defn: str) -> str:
+    """The type a column gets in a Lakehouse when a Copy activity lands it as Delta, as the SQL analytics
+    endpoint shows it (Microsoft Learn, Fabric data types: string -> varchar(8000), timestamp -> datetime2(6))."""
+    t = defn.split()[1].lower()
+    base = t.split("(")[0]
+    if base in ("char", "varchar", "nchar", "nvarchar", "text", "ntext", "uniqueidentifier", "xml"):
+        return f"varchar(8000) COLLATE {FABRIC}"
+    if base in ("datetime", "datetime2", "smalldatetime", "datetimeoffset"):
+        return "datetime2(6)"
+    if base == "money":
+        return "decimal(19,4)"
+    if base == "tinyint":
+        return "smallint"
+    return t
+
+
+def cmd_load() -> None:
+    """The mock estate's source systems (as on premises), the Fabric items, and what the pipelines land in
+    lh_bronze: each source table the old landing loads copied, and the price file."""
+    sys.path.insert(0, str(ROOT / "climb"))
+    import mockestate as m
+    names = m.LAB
+    work = Path(tempfile.mkdtemp())
+    base = m.build(work, names)
+    spec = json.loads((base / "spec.json").read_text(encoding="utf-8"))
+    cur = connect().cursor()
+    sources = [names["ERP"], names["CRM"], names["ARC"]]
+    for db in [*sources, *ITEMS]:
+        collate = f" COLLATE {FABRIC}" if db in ITEMS else ""
+        batch(cur, f"IF DB_ID(N'{db}') IS NOT NULL BEGIN ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+                   f"DROP DATABASE [{db}]; END; CREATE DATABASE [{db}]{collate};")
+    for db in sources:
+        db_cur = connect(db).cursor()
+        for f in sorted((base / "sql" / db / "Tables").glob("*.sql")):
+            batch(db_cur, f.read_text(encoding="utf-8"))
+        batch(cur, (base / "seed" / f"{db}.sql").read_text(encoding="utf-8"))
+
+    # the pipelines: every table the landing database loads from a source system, copied as it is
+    bronze = connect("lh_bronze").cursor()
+    landed = []
+    for table, defs in spec["databases"][names["LND"]]["tables"].items():
+        origin = next((s for s in sources if table in spec["databases"][s]["tables"]), None)
+        if origin is None:
+            continue
+        cols = [d.split()[0] for d in defs]
+        src = spec["databases"][origin]["tables"][table]
+        batch(bronze, f"CREATE TABLE {table} (" + ", ".join(f"[{d.split()[0]}] {lakehouse_type(d)} NULL" for d in src) + ")")
+        batch(bronze, f"INSERT INTO {table} ({', '.join(f'[{c}]' for c in cols)}) "
+                      f"SELECT {', '.join(f'[{c}]' for c in cols)} FROM [{origin}].{table}")
+        landed.append(table)
+    # the price file, landed raw (as the Copy activity reads text) and typed
+    rows = list(csv.reader(io.StringIO((base / "files" / "prices.csv").read_text(encoding="utf-8")), delimiter=";"))
+    batch(bronze, f"CREATE TABLE dbo.PriceRaw (Sku varchar(8000) COLLATE {FABRIC} NULL, Price varchar(8000) COLLATE "
+                  f"{FABRIC} NULL, ValidFrom varchar(8000) COLLATE {FABRIC} NULL)")
+    bronze.executemany("INSERT INTO dbo.PriceRaw VALUES (?, ?, ?)", rows[1:])
+    batch(bronze, "SELECT Sku, CAST(Price AS decimal(19,4)) AS Price, CAST(ValidFrom AS date) AS ValidFrom "
+                  "INTO dbo.Price FROM dbo.PriceRaw")
+    landed += ["dbo.PriceRaw", "dbo.Price"]
+    # an archive is loaded once into gold, as the mapping decides (--map ...=gold/history)
+    gold = connect("wh_gold").cursor()
+    batch(gold, "CREATE SCHEMA history")
+    arc = spec["databases"][names["ARC"]]["tables"]["dbo.FactSalesHistory"]
+    batch(gold, "CREATE TABLE history.FactSalesHistory (" + ", ".join(
+        f"[{d.split()[0]}] {lakehouse_type(d).replace('varchar(8000)', 'varchar(30)')} NULL" for d in arc) + ")")
+    batch(gold, f"INSERT INTO history.FactSalesHistory SELECT * FROM [{names['ARC']}].dbo.FactSalesHistory")
+    shutil.rmtree(work, ignore_errors=True)
+    print(f"load: sources {', '.join(sources)}; items {', '.join(ITEMS)} ({FABRIC}); lh_bronze: {len(landed)} tables "
+          f"({', '.join(t.split('.')[1] for t in landed)}); wh_gold.history.FactSalesHistory loaded once")
+
+
+if __name__ == "__main__":
+    # the loader reads the library path when a process starts: start again with it
+    missing = {k: v for k, v in odbc_env().items() if os.environ.get(k) != v}
+    if missing:
+        os.execve(sys.executable, [sys.executable, *sys.argv], {**os.environ, **missing})
+    if len(sys.argv) < 2 or sys.argv[1] not in ("up", "down", "env", "sql", "load"):
+        sys.exit(__doc__)
+    {"up": cmd_up, "down": cmd_down, "env": cmd_env, "load": cmd_load,
+     "sql": lambda: cmd_sql(sys.argv[2])}[sys.argv[1]]()

@@ -1,0 +1,41 @@
+# fabricsim: a Fabric workspace on your machine, for checking a migration
+
+A migrated estate is checked here without Fabric. One SQL Server 2022 container (Developer Edition) plays both
+sides: the old source systems, as on premises, and the Fabric items, one database each, with Fabric's collation
+`Latin1_General_100_BIN2_UTF8`:
+
+| Database | Stands in for | Built by |
+|---|---|---|
+| `lh_bronze` | a Lakehouse's SQL analytics endpoint | `sim.py load`, as pipelines would: strings `varchar(8000)`, times `datetime2(6)` |
+| `wh_silver`, `wh_gold` | Warehouses | dbt Core with dbt-sqlserver, standing in for dbt-fabric |
+| `meta` | the SQL database for pipeline control tables | (not needed by the mock: dbt replaces them) |
+
+It shows the collation (case-sensitive comparisons and names), the types the items take, and whether the
+translated loads give the rows the old ones gave. It cannot show Fabric's engine: distributed execution, Delta
+files, V-Order, or T-SQL that SQL Server accepts and a Warehouse refuses (keep to the surface in
+`docs/fabric-migration.md`).
+
+## Run it on the mock estate
+
+Needs Docker and, for `sim.py`, the repository's environment (`uv sync`). Starting the container accepts the
+[SQL Server Developer Edition licence](https://www.microsoft.com/en-us/sql-server/sql-server-downloads) (free for
+development and test, not for production).
+
+```bash
+uv run python fabricsim/sim.py up        # the container on 127.0.0.1,14333; the sa password goes to fabricsim/.local.json
+uv run python fabricsim/sim.py load      # source systems, the Fabric items, bronze landed, the archive loaded once
+uv venv fabricsim/.venv --python 3.12 && uv pip install --python fabricsim/.venv/bin/python -r fabricsim/requirements.txt
+eval "$(uv run python fabricsim/sim.py env)"
+(cd fabricsim/dbt_mock && DBT_PROFILES_DIR=. ../.venv/bin/dbt build)
+uv run python climb/mockestate.py /tmp/estate --lab   # the estate's files, with the lab's database names
+uv run ssisbliss migrate-verify --answer lab/mock-answer.json --dir /tmp/estate/mock/ssis --sql /tmp/estate/mock/sql \
+    --target 127.0.0.1,14333 --target-user sa --trust-server-certificate
+uv run python fabricsim/sim.py down
+```
+
+`lab/mock-answer.json` is the answer key: every table the old packages wrote, from running them on real SSIS
+(`lab/lab.py mock`). `dbt_mock/` is the estate translated to dbt by hand. It is the reference a generated
+translation will be measured against.
+
+On a Mac whose Homebrew is not at `/opt/homebrew`, the ODBC driver cannot find its libraries. `sim.py env` sets
+`ODBCSYSINI` and `DYLD_LIBRARY_PATH` for that, and `sim.py` sets them for itself.

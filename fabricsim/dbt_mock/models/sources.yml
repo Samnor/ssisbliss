@@ -1,0 +1,28 @@
+version: 2
+
+# Bronze is the Lakehouse the pipelines land; dbt only reads it. Table names keep their case: the items'
+# collation (Latin1_General_100_BIN2_UTF8) makes names case-sensitive.
+sources:
+  - name: mock_landing
+    database: lh_bronze
+    schema: dbo
+    tables:
+      - {name: customer, identifier: Customer}
+      - {name: product, identifier: Product}
+      - {name: salesorder, identifier: SalesOrder}
+      - {name: salesorderline, identifier: SalesOrderLine}
+      - {name: glentry, identifier: GLEntry}
+      - {name: country, identifier: Country}
+      - {name: contact, identifier: Contact}
+      - {name: priceraw, identifier: PriceRaw}
+  - name: mock_stage
+    database: lh_bronze
+    schema: dbo
+    tables:
+      - {name: price, identifier: Price}
+  - name: history
+    description: the read-only archive, loaded once into gold (--map MOCK_DW_ARCHIVE=gold/history)
+    database: wh_gold
+    schema: history
+    tables:
+      - {name: factsaleshistory, identifier: FactSalesHistory}

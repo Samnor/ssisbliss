@@ -659,5 +659,6 @@ def spec_json(names: dict[str, str] = DEFAULT) -> dict:
 
 if __name__ == "__main__":
     import sys
-    out = build(Path(sys.argv[1] if len(sys.argv) > 1 else "."), RENAMED if "--renamed" in sys.argv else DEFAULT)
+    names = RENAMED if "--renamed" in sys.argv else LAB if "--lab" in sys.argv else DEFAULT
+    out = build(Path(next((a for a in sys.argv[1:] if not a.startswith("--")), ".")), names)
     print(out)
