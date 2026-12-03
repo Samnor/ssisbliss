@@ -669,6 +669,12 @@ def _outputs(c: Component) -> list:
     return [o for o in c.element.findall("outputs/output") if o.get("isErrorOut") != "true"]
 
 
+def _lineage_ref(value: str | None) -> str:
+    """A lineage reference as a property holds it: #{Package\\Flow\\Src.Outputs[...].Columns[X]}, or the id."""
+    v = (value or "").strip()
+    return v[2:-1] if v.startswith("#{") and v.endswith("}") else v
+
+
 def _props(e) -> dict[str, str]:
     return {p.get("name") or "": p.text or "" for p in e.findall("properties/property")}
 
@@ -786,7 +792,9 @@ def flow_model(m: Model, load: Load, r: Renderer, table: Table | None, ddl: dict
             for x in dest.element.iter("externalMetadataColumn"):
                 if ext in (x.get("refId"), x.get("id")):
                     mapped[(ic.get("cachedName") or lineage.get(ic.get("lineageId") or "") or "").lower()] = x.get("name")
-    if mapped:
+    carried = [c for c in cols if table is None or table.column(c)]
+    if mapped and (any(mapped.get(c.lower(), c) != c for c in cols) or any(c.lower() not in mapped for c in carried)):
+        # a column renamed on the way in, or one the destination does not take (it gets the table's default)
         renamed = [(c, mapped[c.lower()]) for c in cols if c.lower() in mapped]
         ctes.append(("mapped", _select([f"{q(a)} as {q(b)}" if a != b else q(a) for a, b in renamed], prev)))
         prev, cols = "mapped", [b for _, b in renamed]
@@ -854,7 +862,7 @@ def _converted(c: Component, cols: list[str], prev: str, lineage: dict, m: Model
     for o in _outputs(c):
         for oc in o.findall("outputColumns/outputColumn"):
             p = _props(oc)
-            src = lineage.get(p.get("SourceInputColumnLineageID") or "") or oc.get("name") or ""
+            src = lineage.get(_lineage_ref(p.get("SourceInputColumnLineageID"))) or oc.get("name") or ""
             try:
                 expr = f"cast({q(src)} as {_convert_type(oc)})"
             except ExprError as e:
@@ -935,7 +943,7 @@ def _aggregate(c: Component, cols: list[str], prev: str, out: str, lineage: dict
     for oc in o.findall("outputColumns/outputColumn"):
         p = _props(oc)
         name = oc.get("name") or ""
-        src = lineage.get(p.get("AggregationColumnId") or "") or p.get("SourceColumn") or name
+        src = lineage.get(_lineage_ref(p.get("AggregationColumnId"))) or p.get("SourceColumn") or name
         kind = (p.get("AggregationType") or "0").strip()
         if kind == "0":
             groups.append(q(src))

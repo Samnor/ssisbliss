@@ -1,0 +1,70 @@
+<?xml version="1.0"?>
+<DTS:Executable xmlns:DTS="www.microsoft.com/SqlServer/Dts"
+  DTS:refId="Package"
+  DTS:CreationDate="12/3/2026 1:01:33 PM"
+  DTS:CreationName="Microsoft.Package"
+  DTS:CreatorComputerName="LAB"
+  DTS:CreatorName="LAB"
+  DTS:DTSID="{EF7C6BE1-9DD5-42E8-BFCB-BDA3F01263C8}"
+  DTS:ExecutableType="Microsoft.Package"
+  DTS:LastModifiedProductVersion="15.0.4470.1"
+  DTS:LocaleID="1033"
+  DTS:ObjectName="Export_ByParameter"
+  DTS:ProtectionLevel="0"
+  DTS:VersionGUID="{66965CE3-FF38-46D8-B5E4-C7F31FB0D0CF}">
+  <DTS:Property
+    DTS:Name="PackageFormatVersion">8</DTS:Property>
+  <DTS:ConnectionManagers>
+    <DTS:ConnectionManager
+      DTS:refId="Package.ConnectionManagers[MOCK_OUTBOUND]"
+      DTS:CreationName="OLEDB"
+      DTS:DTSID="{57F886FD-D51E-4D25-99DF-F1177F06D215}"
+      DTS:ObjectName="MOCK_OUTBOUND">
+      <DTS:ObjectData>
+        <DTS:ConnectionManager
+          DTS:ConnectionString="Data Source=localhost,14331;Initial Catalog=MOCK_OUTBOUND;Provider=MSOLEDBSQL;Integrated Security=SSPI;" />
+      </DTS:ObjectData>
+    </DTS:ConnectionManager>
+  </DTS:ConnectionManagers>
+  <DTS:PackageParameters>
+    <DTS:PackageParameter
+      DTS:CreationName=""
+      DTS:DataType="8"
+      DTS:DTSID="{B73473F1-DA08-4E4D-AF00-2009FC1AD421}"
+      DTS:ObjectName="SourceTable">
+      <DTS:Property
+        DTS:DataType="8"
+        DTS:Name="ParameterValue">dbo.SalesExport</DTS:Property>
+    </DTS:PackageParameter>
+  </DTS:PackageParameters>
+  <DTS:Variables>
+    <DTS:Variable
+      DTS:CreationName=""
+      DTS:DTSID="{36CC4D53-958E-462E-B5FB-F1DCC8409651}"
+      DTS:IncludeInDebugDump="2345"
+      DTS:Namespace="User"
+      DTS:ObjectName="FromMonth">
+      <DTS:VariableValue
+        DTS:DataType="8">2020-01</DTS:VariableValue>
+    </DTS:Variable>
+  </DTS:Variables>
+  <DTS:Executables>
+    <DTS:Executable
+      DTS:refId="Package\SQL 1"
+      DTS:CreationName="Microsoft.ExecuteSQLTask"
+      DTS:DTSID="{6712AA08-45CE-4FF6-8248-A13CF1ADC5EF}"
+      DTS:ExecutableType="Microsoft.ExecuteSQLTask"
+      DTS:LocaleID="-1"
+      DTS:ObjectName="SQL 1"
+      DTS:ThreadHint="0">
+      <DTS:Variables />
+      <DTS:PropertyExpression
+        DTS:Name="SqlStatementSource">"SELECT * FROM " + @[$Package::SourceTable] + " WHERE YearMonth &gt;= '" + @[User::FromMonth] + "'"</DTS:PropertyExpression>
+      <DTS:ObjectData>
+        <SQLTask:SqlTaskData
+          SQLTask:Connection="{57F886FD-D51E-4D25-99DF-F1177F06D215}"
+          SQLTask:SqlStatementSource="SELECT * FROM dbo.SalesExport WHERE YearMonth &gt;= '2020-01'" xmlns:SQLTask="www.microsoft.com/sqlserver/dts/tasks/sqltask" />
+      </DTS:ObjectData>
+    </DTS:Executable>
+  </DTS:Executables>
+</DTS:Executable>

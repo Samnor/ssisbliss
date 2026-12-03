@@ -1,0 +1,72 @@
+<?xml version="1.0"?>
+<DTS:Executable xmlns:DTS="www.microsoft.com/SqlServer/Dts"
+  DTS:refId="Package"
+  DTS:CreationDate="12/3/2026 1:01:32 PM"
+  DTS:CreationName="Microsoft.Package"
+  DTS:CreatorComputerName="LAB"
+  DTS:CreatorName="LAB"
+  DTS:DTSID="{4E4FB10F-3946-4F9E-8329-1CD3D4FB7899}"
+  DTS:ExecutableType="Microsoft.Package"
+  DTS:LastModifiedProductVersion="15.0.4470.1"
+  DTS:LocaleID="1033"
+  DTS:ObjectName="Sales_History"
+  DTS:ProtectionLevel="0"
+  DTS:VersionGUID="{6B4284FE-EA2C-459F-B9BE-26E8FD6144AA}">
+  <DTS:Property
+    DTS:Name="PackageFormatVersion">8</DTS:Property>
+  <DTS:ConnectionManagers>
+    <DTS:ConnectionManager
+      DTS:refId="Package.ConnectionManagers[MOCK_MART_SALES]"
+      DTS:CreationName="OLEDB"
+      DTS:DTSID="{862331A7-98F3-4319-9F8A-A85FE5DB868C}"
+      DTS:ObjectName="MOCK_MART_SALES">
+      <DTS:ObjectData>
+        <DTS:ConnectionManager
+          DTS:ConnectionString="Data Source=localhost,14331;Initial Catalog=MOCK_MART_SALES;Provider=MSOLEDBSQL;Integrated Security=SSPI;" />
+      </DTS:ObjectData>
+    </DTS:ConnectionManager>
+  </DTS:ConnectionManagers>
+  <DTS:Variables />
+  <DTS:Executables>
+    <DTS:Executable
+      DTS:refId="Package\SQL 1"
+      DTS:CreationName="Microsoft.ExecuteSQLTask"
+      DTS:DTSID="{367839E4-11E6-4AEC-AAFD-83DDBCABD78E}"
+      DTS:ExecutableType="Microsoft.ExecuteSQLTask"
+      DTS:LocaleID="-1"
+      DTS:ObjectName="SQL 1"
+      DTS:ThreadHint="0">
+      <DTS:Variables />
+      <DTS:ObjectData>
+        <SQLTask:SqlTaskData
+          SQLTask:Connection="{862331A7-98F3-4319-9F8A-A85FE5DB868C}"
+          SQLTask:SqlStatementSource="TRUNCATE TABLE dbo.SalesHistory" xmlns:SQLTask="www.microsoft.com/sqlserver/dts/tasks/sqltask" />
+      </DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable
+      DTS:refId="Package\SQL 2"
+      DTS:CreationName="Microsoft.ExecuteSQLTask"
+      DTS:DTSID="{9554B429-AFAD-4581-B5FD-9E104F7F0EA7}"
+      DTS:ExecutableType="Microsoft.ExecuteSQLTask"
+      DTS:LocaleID="-1"
+      DTS:ObjectName="SQL 2"
+      DTS:ThreadHint="0">
+      <DTS:Variables />
+      <DTS:ObjectData>
+        <SQLTask:SqlTaskData
+          SQLTask:Connection="{862331A7-98F3-4319-9F8A-A85FE5DB868C}"
+          SQLTask:SqlStatementSource="INSERT INTO dbo.SalesHistory (Year, Amount) SELECT y, SUM(a) FROM (SELECT d.Year AS y, f.Amount AS a FROM MOCK_DW.dbo.FactSales f JOIN MOCK_DW.dbo.DimDate d ON d.DateKey = f.DateKey UNION ALL SELECT h.DateKey / 10000, h.Amount FROM MOCK_DW_ARCHIVE.dbo.FactSalesHistory h) x GROUP BY y" xmlns:SQLTask="www.microsoft.com/sqlserver/dts/tasks/sqltask" />
+      </DTS:ObjectData>
+    </DTS:Executable>
+  </DTS:Executables>
+  <DTS:PrecedenceConstraints>
+    <DTS:PrecedenceConstraint
+      DTS:refId="Package.PrecedenceConstraints[{8A0F0BA5-30F7-4891-A511-31EA87345CC9\}]"
+      DTS:CreationName=""
+      DTS:DTSID="{8A0F0BA5-30F7-4891-A511-31EA87345CC9}"
+      DTS:From="Package\SQL 1"
+      DTS:LogicalAnd="True"
+      DTS:ObjectName="{8A0F0BA5-30F7-4891-A511-31EA87345CC9}"
+      DTS:To="Package\SQL 2" />
+  </DTS:PrecedenceConstraints>
+</DTS:Executable>

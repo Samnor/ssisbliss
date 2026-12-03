@@ -39,6 +39,9 @@ Write-Output ([MockBuild]::Build("$mock\spec.json", "$mock\ispac"))
 & $python "$mock\mock_run.py" run
 if ($LASTEXITCODE -ne 0) { throw "run failed" }
 Write-S3Object -BucketName $Lab.bucket -Key $Lab.answer_key -File "$mock\answer.json" -Region $Lab.region | Out-Null
+# The packages as the SSIS object model saved them: lineage ids, paths, column mappings, for migrate-dbt to read
+Compress-Archive -Path "$mock\ispac\*.ispac" -DestinationPath "$mock\ispac.zip" -Force
+Write-S3Object -BucketName $Lab.bucket -Key $Lab.ispac_key -File "$mock\ispac.zip" -Region $Lab.region | Out-Null
 
 # The same estate read back from the catalog: the XML SSIS itself saved, not the files climb/ renders.
 & 'C:\lab\tools\venv\Scripts\ssisbliss.exe' migrate-layers --server localhost,14331 --trust-server-certificate `

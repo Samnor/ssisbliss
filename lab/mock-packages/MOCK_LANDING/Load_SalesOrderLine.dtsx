@@ -1,0 +1,105 @@
+<?xml version="1.0"?>
+<DTS:Executable xmlns:DTS="www.microsoft.com/SqlServer/Dts"
+  DTS:refId="Package"
+  DTS:CreationDate="12/3/2026 1:01:28 PM"
+  DTS:CreationName="Microsoft.Package"
+  DTS:CreatorComputerName="LAB"
+  DTS:CreatorName="LAB"
+  DTS:DTSID="{69454CE9-3694-4C6A-86AF-61D068A22C04}"
+  DTS:ExecutableType="Microsoft.Package"
+  DTS:LastModifiedProductVersion="15.0.4470.1"
+  DTS:LocaleID="1033"
+  DTS:ObjectName="Load_SalesOrderLine"
+  DTS:ProtectionLevel="0"
+  DTS:VersionGUID="{F72A7C66-3ED1-465B-82D2-89788EFE0D8E}">
+  <DTS:Property
+    DTS:Name="PackageFormatVersion">8</DTS:Property>
+  <DTS:ConnectionManagers>
+    <DTS:ConnectionManager
+      DTS:refId="Package.ConnectionManagers[MOCK_ETL]"
+      DTS:CreationName="OLEDB"
+      DTS:DTSID="{B29913DD-5EDA-416D-939E-A99A371B563F}"
+      DTS:ObjectName="MOCK_ETL">
+      <DTS:ObjectData>
+        <DTS:ConnectionManager
+          DTS:ConnectionString="Data Source=localhost,14331;Initial Catalog=MOCK_ETL;Provider=MSOLEDBSQL;Integrated Security=SSPI;" />
+      </DTS:ObjectData>
+    </DTS:ConnectionManager>
+    <DTS:ConnectionManager
+      DTS:refId="Package.ConnectionManagers[MOCK_LANDING]"
+      DTS:CreationName="OLEDB"
+      DTS:DTSID="{E1C14683-670C-4120-99CF-053C1F212785}"
+      DTS:ObjectName="MOCK_LANDING">
+      <DTS:ObjectData>
+        <DTS:ConnectionManager
+          DTS:ConnectionString="Data Source=localhost,14331;Initial Catalog=MOCK_LANDING;Provider=MSOLEDBSQL;Integrated Security=SSPI;" />
+      </DTS:ObjectData>
+    </DTS:ConnectionManager>
+  </DTS:ConnectionManagers>
+  <DTS:Variables />
+  <DTS:Executables>
+    <DTS:Executable
+      DTS:refId="Package\SQL 1"
+      DTS:CreationName="Microsoft.ExecuteSQLTask"
+      DTS:DTSID="{1FDF5B7A-0706-4BB7-BD2C-F85B4C8462AC}"
+      DTS:ExecutableType="Microsoft.ExecuteSQLTask"
+      DTS:LocaleID="-1"
+      DTS:ObjectName="SQL 1"
+      DTS:ThreadHint="0">
+      <DTS:Variables />
+      <DTS:ObjectData>
+        <SQLTask:SqlTaskData
+          SQLTask:Connection="{E1C14683-670C-4120-99CF-053C1F212785}"
+          SQLTask:SqlStatementSource="TRUNCATE TABLE dbo.SalesOrderLine" xmlns:SQLTask="www.microsoft.com/sqlserver/dts/tasks/sqltask" />
+      </DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable
+      DTS:refId="Package\SQL 2"
+      DTS:CreationName="Microsoft.ExecuteSQLTask"
+      DTS:DTSID="{6E056E29-BBEB-412E-8801-E4E6C513E68F}"
+      DTS:ExecutableType="Microsoft.ExecuteSQLTask"
+      DTS:LocaleID="-1"
+      DTS:ObjectName="SQL 2"
+      DTS:ThreadHint="0">
+      <DTS:Variables />
+      <DTS:ObjectData>
+        <SQLTask:SqlTaskData
+          SQLTask:Connection="{E1C14683-670C-4120-99CF-053C1F212785}"
+          SQLTask:SqlStatementSource="INSERT INTO dbo.SalesOrderLine (OrderId, LineNumber, ProductId, Quantity, UnitPrice) SELECT OrderId, LineNumber, ProductId, Quantity, UnitPrice FROM MOCK_SRC_ERP.dbo.SalesOrderLine" xmlns:SQLTask="www.microsoft.com/sqlserver/dts/tasks/sqltask" />
+      </DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable
+      DTS:refId="Package\SQL 3"
+      DTS:CreationName="Microsoft.ExecuteSQLTask"
+      DTS:DTSID="{B5B6541B-C689-4D94-9D16-8D4B154DC988}"
+      DTS:ExecutableType="Microsoft.ExecuteSQLTask"
+      DTS:LocaleID="-1"
+      DTS:ObjectName="SQL 3"
+      DTS:ThreadHint="0">
+      <DTS:Variables />
+      <DTS:ObjectData>
+        <SQLTask:SqlTaskData
+          SQLTask:Connection="{B29913DD-5EDA-416D-939E-A99A371B563F}"
+          SQLTask:SqlStatementSource="INSERT INTO dbo.LoadLog (Package, RowsLoaded) SELECT N'Load_SalesOrderLine', 0" xmlns:SQLTask="www.microsoft.com/sqlserver/dts/tasks/sqltask" />
+      </DTS:ObjectData>
+    </DTS:Executable>
+  </DTS:Executables>
+  <DTS:PrecedenceConstraints>
+    <DTS:PrecedenceConstraint
+      DTS:refId="Package.PrecedenceConstraints[{7662ECA8-B3E4-46B6-831C-9382116E44FF\}]"
+      DTS:CreationName=""
+      DTS:DTSID="{7662ECA8-B3E4-46B6-831C-9382116E44FF}"
+      DTS:From="Package\SQL 1"
+      DTS:LogicalAnd="True"
+      DTS:ObjectName="{7662ECA8-B3E4-46B6-831C-9382116E44FF}"
+      DTS:To="Package\SQL 2" />
+    <DTS:PrecedenceConstraint
+      DTS:refId="Package.PrecedenceConstraints[{C969D829-EEC3-475C-92AE-822580967DC7\}]"
+      DTS:CreationName=""
+      DTS:DTSID="{C969D829-EEC3-475C-92AE-822580967DC7}"
+      DTS:From="Package\SQL 2"
+      DTS:LogicalAnd="True"
+      DTS:ObjectName="{C969D829-EEC3-475C-92AE-822580967DC7}"
+      DTS:To="Package\SQL 3" />
+  </DTS:PrecedenceConstraints>
+</DTS:Executable>

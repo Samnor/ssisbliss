@@ -1,0 +1,47 @@
+<?xml version="1.0"?>
+<DTS:Executable xmlns:DTS="www.microsoft.com/SqlServer/Dts"
+  DTS:refId="Package"
+  DTS:CreationDate="12/3/2026 1:01:31 PM"
+  DTS:CreationName="Microsoft.Package"
+  DTS:CreatorComputerName="LAB"
+  DTS:CreatorName="LAB"
+  DTS:DTSID="{27A581A6-EB5A-4F49-A227-7FA69CFE8C10}"
+  DTS:ExecutableType="Microsoft.Package"
+  DTS:LastModifiedProductVersion="15.0.4470.1"
+  DTS:LocaleID="1033"
+  DTS:ObjectName="Stage_GLEntry"
+  DTS:ProtectionLevel="0"
+  DTS:VersionGUID="{4DFE2062-333B-4301-98F6-6150CB0EE765}">
+  <DTS:Property
+    DTS:Name="PackageFormatVersion">8</DTS:Property>
+  <DTS:ConnectionManagers>
+    <DTS:ConnectionManager
+      DTS:refId="Package.ConnectionManagers[MOCK_STAGE]"
+      DTS:CreationName="OLEDB"
+      DTS:DTSID="{8D3EDE44-5630-4EEF-B041-867A424867BA}"
+      DTS:ObjectName="MOCK_STAGE">
+      <DTS:ObjectData>
+        <DTS:ConnectionManager
+          DTS:ConnectionString="Data Source=localhost,14331;Initial Catalog=MOCK_STAGE;Provider=MSOLEDBSQL;Integrated Security=SSPI;" />
+      </DTS:ObjectData>
+    </DTS:ConnectionManager>
+  </DTS:ConnectionManagers>
+  <DTS:Variables />
+  <DTS:Executables>
+    <DTS:Executable
+      DTS:refId="Package\SQL 1"
+      DTS:CreationName="Microsoft.ExecuteSQLTask"
+      DTS:DTSID="{DD584394-96E8-4D19-8EFF-B003AD6502CB}"
+      DTS:ExecutableType="Microsoft.ExecuteSQLTask"
+      DTS:LocaleID="-1"
+      DTS:ObjectName="SQL 1"
+      DTS:ThreadHint="0">
+      <DTS:Variables />
+      <DTS:ObjectData>
+        <SQLTask:SqlTaskData
+          SQLTask:Connection="{8D3EDE44-5630-4EEF-B041-867A424867BA}"
+          SQLTask:SqlStatementSource="INSERT INTO dbo.GLEntry (EntryId, Account, CostCenter, PostingDate, Amount, Text, RowGuid) SELECT EntryId, Account, CostCenter, PostingDate, Amount, Text, RowGuid FROM MOCK_LANDING.dbo.GLEntry" xmlns:SQLTask="www.microsoft.com/sqlserver/dts/tasks/sqltask" />
+      </DTS:ObjectData>
+    </DTS:Executable>
+  </DTS:Executables>
+</DTS:Executable>

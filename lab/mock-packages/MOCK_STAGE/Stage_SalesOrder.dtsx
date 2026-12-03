@@ -1,0 +1,72 @@
+<?xml version="1.0"?>
+<DTS:Executable xmlns:DTS="www.microsoft.com/SqlServer/Dts"
+  DTS:refId="Package"
+  DTS:CreationDate="12/3/2026 1:01:31 PM"
+  DTS:CreationName="Microsoft.Package"
+  DTS:CreatorComputerName="LAB"
+  DTS:CreatorName="LAB"
+  DTS:DTSID="{3300DA4C-0F78-4238-A701-655755ECE111}"
+  DTS:ExecutableType="Microsoft.Package"
+  DTS:LastModifiedProductVersion="15.0.4470.1"
+  DTS:LocaleID="1033"
+  DTS:ObjectName="Stage_SalesOrder"
+  DTS:ProtectionLevel="0"
+  DTS:VersionGUID="{13ED010F-CE5A-4D8B-8C43-09A588598EB7}">
+  <DTS:Property
+    DTS:Name="PackageFormatVersion">8</DTS:Property>
+  <DTS:ConnectionManagers>
+    <DTS:ConnectionManager
+      DTS:refId="Package.ConnectionManagers[MOCK_STAGE]"
+      DTS:CreationName="OLEDB"
+      DTS:DTSID="{BE336508-AC0F-4A70-A8E7-F79CCF611C66}"
+      DTS:ObjectName="MOCK_STAGE">
+      <DTS:ObjectData>
+        <DTS:ConnectionManager
+          DTS:ConnectionString="Data Source=localhost,14331;Initial Catalog=MOCK_STAGE;Provider=MSOLEDBSQL;Integrated Security=SSPI;" />
+      </DTS:ObjectData>
+    </DTS:ConnectionManager>
+  </DTS:ConnectionManagers>
+  <DTS:Variables />
+  <DTS:Executables>
+    <DTS:Executable
+      DTS:refId="Package\SQL 1"
+      DTS:CreationName="Microsoft.ExecuteSQLTask"
+      DTS:DTSID="{4A5A1991-0544-4A54-B115-9C2F0EB0FAC3}"
+      DTS:ExecutableType="Microsoft.ExecuteSQLTask"
+      DTS:LocaleID="-1"
+      DTS:ObjectName="SQL 1"
+      DTS:ThreadHint="0">
+      <DTS:Variables />
+      <DTS:ObjectData>
+        <SQLTask:SqlTaskData
+          SQLTask:Connection="{BE336508-AC0F-4A70-A8E7-F79CCF611C66}"
+          SQLTask:SqlStatementSource="TRUNCATE TABLE dbo.SalesOrder" xmlns:SQLTask="www.microsoft.com/sqlserver/dts/tasks/sqltask" />
+      </DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable
+      DTS:refId="Package\SQL 2"
+      DTS:CreationName="Microsoft.ExecuteSQLTask"
+      DTS:DTSID="{31A0FB9C-50F3-451F-9EE1-68DA42E68D63}"
+      DTS:ExecutableType="Microsoft.ExecuteSQLTask"
+      DTS:LocaleID="-1"
+      DTS:ObjectName="SQL 2"
+      DTS:ThreadHint="0">
+      <DTS:Variables />
+      <DTS:ObjectData>
+        <SQLTask:SqlTaskData
+          SQLTask:Connection="{BE336508-AC0F-4A70-A8E7-F79CCF611C66}"
+          SQLTask:SqlStatementSource="INSERT INTO dbo.SalesOrder (OrderId, CustomerId, OrderDate, Status, Currency, ModifiedAt) SELECT OrderId, CustomerId, OrderDate, Status, Currency, ModifiedAt FROM MOCK_LANDING.dbo.SalesOrder" xmlns:SQLTask="www.microsoft.com/sqlserver/dts/tasks/sqltask" />
+      </DTS:ObjectData>
+    </DTS:Executable>
+  </DTS:Executables>
+  <DTS:PrecedenceConstraints>
+    <DTS:PrecedenceConstraint
+      DTS:refId="Package.PrecedenceConstraints[{63D4F638-65C2-40C0-A5DE-89C458B4C13D\}]"
+      DTS:CreationName=""
+      DTS:DTSID="{63D4F638-65C2-40C0-A5DE-89C458B4C13D}"
+      DTS:From="Package\SQL 1"
+      DTS:LogicalAnd="True"
+      DTS:ObjectName="{63D4F638-65C2-40C0-A5DE-89C458B4C13D}"
+      DTS:To="Package\SQL 2" />
+  </DTS:PrecedenceConstraints>
+</DTS:Executable>

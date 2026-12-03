@@ -1,0 +1,72 @@
+<?xml version="1.0"?>
+<DTS:Executable xmlns:DTS="www.microsoft.com/SqlServer/Dts"
+  DTS:refId="Package"
+  DTS:CreationDate="12/3/2026 1:01:32 PM"
+  DTS:CreationName="Microsoft.Package"
+  DTS:CreatorComputerName="LAB"
+  DTS:CreatorName="LAB"
+  DTS:DTSID="{D6F4C484-8872-4770-9986-8809AA7C9335}"
+  DTS:ExecutableType="Microsoft.Package"
+  DTS:LastModifiedProductVersion="15.0.4470.1"
+  DTS:LocaleID="1033"
+  DTS:ObjectName="Budget_vs_Actual"
+  DTS:ProtectionLevel="0"
+  DTS:VersionGUID="{7369445E-FFBE-4F8B-B163-E02311314A01}">
+  <DTS:Property
+    DTS:Name="PackageFormatVersion">8</DTS:Property>
+  <DTS:ConnectionManagers>
+    <DTS:ConnectionManager
+      DTS:refId="Package.ConnectionManagers[MOCK_MART_FINANCE]"
+      DTS:CreationName="OLEDB"
+      DTS:DTSID="{B2F7FC1A-575B-4B98-BA29-FD12169EC206}"
+      DTS:ObjectName="MOCK_MART_FINANCE">
+      <DTS:ObjectData>
+        <DTS:ConnectionManager
+          DTS:ConnectionString="Data Source=localhost,14331;Initial Catalog=MOCK_MART_FINANCE;Provider=MSOLEDBSQL;Integrated Security=SSPI;" />
+      </DTS:ObjectData>
+    </DTS:ConnectionManager>
+  </DTS:ConnectionManagers>
+  <DTS:Variables />
+  <DTS:Executables>
+    <DTS:Executable
+      DTS:refId="Package\SQL 1"
+      DTS:CreationName="Microsoft.ExecuteSQLTask"
+      DTS:DTSID="{329D0E55-3D56-4F21-95E7-CEFBA5945154}"
+      DTS:ExecutableType="Microsoft.ExecuteSQLTask"
+      DTS:LocaleID="-1"
+      DTS:ObjectName="SQL 1"
+      DTS:ThreadHint="0">
+      <DTS:Variables />
+      <DTS:ObjectData>
+        <SQLTask:SqlTaskData
+          SQLTask:Connection="{B2F7FC1A-575B-4B98-BA29-FD12169EC206}"
+          SQLTask:SqlStatementSource="TRUNCATE TABLE dbo.BudgetVsActual" xmlns:SQLTask="www.microsoft.com/sqlserver/dts/tasks/sqltask" />
+      </DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable
+      DTS:refId="Package\SQL 2"
+      DTS:CreationName="Microsoft.ExecuteSQLTask"
+      DTS:DTSID="{240EA80C-52BD-4A2A-982E-7BF4F9184AD5}"
+      DTS:ExecutableType="Microsoft.ExecuteSQLTask"
+      DTS:LocaleID="-1"
+      DTS:ObjectName="SQL 2"
+      DTS:ThreadHint="0">
+      <DTS:Variables />
+      <DTS:ObjectData>
+        <SQLTask:SqlTaskData
+          SQLTask:Connection="{B2F7FC1A-575B-4B98-BA29-FD12169EC206}"
+          SQLTask:SqlStatementSource="INSERT INTO dbo.BudgetVsActual (Account, Actual) SELECT g.Account, SUM(g.Amount) FROM MOCK_ODS.dbo.GLEntry g WHERE YEAR(g.PostingDate) = YEAR(GETDATE()) GROUP BY g.Account" xmlns:SQLTask="www.microsoft.com/sqlserver/dts/tasks/sqltask" />
+      </DTS:ObjectData>
+    </DTS:Executable>
+  </DTS:Executables>
+  <DTS:PrecedenceConstraints>
+    <DTS:PrecedenceConstraint
+      DTS:refId="Package.PrecedenceConstraints[{22212439-C483-49FA-95FF-AD57D5718486\}]"
+      DTS:CreationName=""
+      DTS:DTSID="{22212439-C483-49FA-95FF-AD57D5718486}"
+      DTS:From="Package\SQL 1"
+      DTS:LogicalAnd="True"
+      DTS:ObjectName="{22212439-C483-49FA-95FF-AD57D5718486}"
+      DTS:To="Package\SQL 2" />
+  </DTS:PrecedenceConstraints>
+</DTS:Executable>

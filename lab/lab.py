@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import os
 import secrets
 import string
@@ -49,6 +50,7 @@ IMAGE_DIR = LAB_DIR / "image"
 BOOT_DIR = LAB_DIR / "boot"
 SEED_DIR = LAB_DIR / "seed"
 TOOLS_DIR = LAB_DIR / "tools"
+MOCK_PACKAGES = LAB_DIR / "mock-packages"      # the mock estate's packages as SSIS saved them (lab.py mock)
 VERSIONS = json.loads((LAB_DIR / "versions.json").read_text())
 def settings() -> dict:
     local = LAB_DIR / "lab.local.json"
@@ -407,6 +409,11 @@ def cmd_verify(a) -> None:
     sys.exit(0 if ok else 1)
 
 
+def scrub(data: bytes) -> bytes:
+    """A package without the lab host's name and account (DTS:CreatorComputerName, DTS:CreatorName)."""
+    return re.sub(rb'(DTS:Creator(?:ComputerName|Name)=")[^"]*"', rb'\1LAB"', data)
+
+
 def cmd_mock(a) -> None:
     """The mock estate as the answer key: built here with the lab's names, run on the host, the result downloaded."""
     import shutil
@@ -419,7 +426,8 @@ def cmd_mock(a) -> None:
     for f in ("mock_run.py", "mock_build.cs"):
         shutil.copy(TOOLS_DIR / f, base / f)
     archive = shutil.make_archive(str(work / "mock-estate"), "zip", base)
-    keys = {"mock_key": "mock/mock-estate.zip", "answer_key": "mock/answer.json", "layers_key": "mock/layers-catalog.json"}
+    keys = {"mock_key": "mock/mock-estate.zip", "answer_key": "mock/answer.json", "layers_key": "mock/layers-catalog.json",
+            "ispac_key": "mock/ispac.zip"}
     aws("s3", "cp", archive, f"s3://{ctx['bucket']}/{keys['mock_key']}", parse=False)
     print(run_powershell(iid, (TOOLS_DIR / "mock-estate.ps1").read_text(), {**ctx, **keys}, timeout_s=a.timeout,
                          label="mock-estate"))
@@ -429,6 +437,20 @@ def cmd_mock(a) -> None:
     ok = sum(e["status"] == "succeeded" for e in answer["executions"])
     print(f"answer key: {dest} ({ok} of {len(answer['executions'])} executions succeeded, "
           f"{len(answer['tables'])} tables)")
+    # the packages as SSIS saved them, one folder per project: what migrate-dbt is checked on
+    import zipfile
+    built = work / "ispac.zip"
+    aws("s3", "cp", f"s3://{ctx['bucket']}/{keys['ispac_key']}", str(built), parse=False)
+    shutil.rmtree(MOCK_PACKAGES, ignore_errors=True)
+    with zipfile.ZipFile(built) as outer:
+        for name in outer.namelist():
+            with zipfile.ZipFile(outer.open(name)) as ispac:
+                folder = MOCK_PACKAGES / Path(name).stem
+                folder.mkdir(parents=True)
+                for member in ispac.namelist():
+                    if member.endswith((".dtsx", ".params", ".conmgr")) and "/" not in member:
+                        (folder / member).write_bytes(scrub(ispac.read(member)))
+    print(f"packages as SSIS saved them: {MOCK_PACKAGES} ({len(list(MOCK_PACKAGES.rglob('*.dtsx')))} .dtsx)")
     # migrate-layers on the deployed projects must give the roles the estate was designed with
     layers_file = work / "layers-catalog.json"
     aws("s3", "cp", f"s3://{ctx['bucket']}/{keys['layers_key']}", str(layers_file), parse=False)

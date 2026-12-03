@@ -1,0 +1,134 @@
+<?xml version="1.0"?>
+<DTS:Executable xmlns:DTS="www.microsoft.com/SqlServer/Dts"
+  DTS:refId="Package"
+  DTS:CreationDate="12/3/2026 1:01:32 PM"
+  DTS:CreationName="Microsoft.Package"
+  DTS:CreatorComputerName="LAB"
+  DTS:CreatorName="LAB"
+  DTS:DTSID="{00A1F294-8F6F-41B5-AA70-7240641CC131}"
+  DTS:ExecutableType="Microsoft.Package"
+  DTS:LastModifiedProductVersion="15.0.4470.1"
+  DTS:LocaleID="1033"
+  DTS:ObjectName="DW_Main"
+  DTS:ProtectionLevel="0"
+  DTS:VersionGUID="{C140D2A2-0ADE-4C29-9F47-C22FEB0FA876}">
+  <DTS:Property
+    DTS:Name="PackageFormatVersion">8</DTS:Property>
+  <DTS:Variables />
+  <DTS:Executables>
+    <DTS:Executable
+      DTS:refId="Package\Run Load_DimCustomer"
+      DTS:CreationName="Microsoft.ExecutePackageTask"
+      DTS:DTSID="{0E967352-4DD7-4416-AA2D-490875F31E6C}"
+      DTS:ExecutableType="Microsoft.ExecutePackageTask"
+      DTS:LocaleID="-1"
+      DTS:ObjectName="Run Load_DimCustomer"
+      DTS:TaskContact="Microsoft Corporation; Microsoft SQL Server; Microsoft Corporation; All Rights Reserved;http://www.microsoft.com/sql/support/default.asp;1">
+      <DTS:Variables />
+      <DTS:ObjectData>
+        <ExecutePackageTask>
+          <UseProjectReference>True</UseProjectReference>
+          <PackageName>Load_DimCustomer.dtsx</PackageName>
+        </ExecutePackageTask>
+      </DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable
+      DTS:refId="Package\Run Load_DimDate"
+      DTS:CreationName="Microsoft.ExecutePackageTask"
+      DTS:DTSID="{E38B261C-83AC-4356-AF2F-425140EF3C73}"
+      DTS:ExecutableType="Microsoft.ExecutePackageTask"
+      DTS:LocaleID="-1"
+      DTS:ObjectName="Run Load_DimDate"
+      DTS:TaskContact="Microsoft Corporation; Microsoft SQL Server; Microsoft Corporation; All Rights Reserved;http://www.microsoft.com/sql/support/default.asp;1">
+      <DTS:Variables />
+      <DTS:ObjectData>
+        <ExecutePackageTask>
+          <UseProjectReference>True</UseProjectReference>
+          <PackageName>Load_DimDate.dtsx</PackageName>
+        </ExecutePackageTask>
+      </DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable
+      DTS:refId="Package\Run Load_DimProduct"
+      DTS:CreationName="Microsoft.ExecutePackageTask"
+      DTS:DTSID="{1B73980C-FA48-4045-8127-74B2B2477FA3}"
+      DTS:ExecutableType="Microsoft.ExecutePackageTask"
+      DTS:LocaleID="-1"
+      DTS:ObjectName="Run Load_DimProduct"
+      DTS:TaskContact="Microsoft Corporation; Microsoft SQL Server; Microsoft Corporation; All Rights Reserved;http://www.microsoft.com/sql/support/default.asp;1">
+      <DTS:Variables />
+      <DTS:ObjectData>
+        <ExecutePackageTask>
+          <UseProjectReference>True</UseProjectReference>
+          <PackageName>Load_DimProduct.dtsx</PackageName>
+        </ExecutePackageTask>
+      </DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable
+      DTS:refId="Package\Run Load_FactGL"
+      DTS:CreationName="Microsoft.ExecutePackageTask"
+      DTS:DTSID="{64D59AB7-EF6D-42DE-85DC-727F00B15D0C}"
+      DTS:ExecutableType="Microsoft.ExecutePackageTask"
+      DTS:LocaleID="-1"
+      DTS:ObjectName="Run Load_FactGL"
+      DTS:TaskContact="Microsoft Corporation; Microsoft SQL Server; Microsoft Corporation; All Rights Reserved;http://www.microsoft.com/sql/support/default.asp;1">
+      <DTS:Variables />
+      <DTS:ObjectData>
+        <ExecutePackageTask>
+          <UseProjectReference>True</UseProjectReference>
+          <PackageName>Load_FactGL.dtsx</PackageName>
+        </ExecutePackageTask>
+      </DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable
+      DTS:refId="Package\Run Load_FactSales"
+      DTS:CreationName="Microsoft.ExecutePackageTask"
+      DTS:DTSID="{3FF09125-7EBF-4330-9A7C-A3879C604196}"
+      DTS:ExecutableType="Microsoft.ExecutePackageTask"
+      DTS:LocaleID="-1"
+      DTS:ObjectName="Run Load_FactSales"
+      DTS:TaskContact="Microsoft Corporation; Microsoft SQL Server; Microsoft Corporation; All Rights Reserved;http://www.microsoft.com/sql/support/default.asp;1">
+      <DTS:Variables />
+      <DTS:ObjectData>
+        <ExecutePackageTask>
+          <UseProjectReference>True</UseProjectReference>
+          <PackageName>Load_FactSales.dtsx</PackageName>
+        </ExecutePackageTask>
+      </DTS:ObjectData>
+    </DTS:Executable>
+  </DTS:Executables>
+  <DTS:PrecedenceConstraints>
+    <DTS:PrecedenceConstraint
+      DTS:refId="Package.PrecedenceConstraints[{59D14D94-60B8-4CCD-9FB9-73A54B94D128\}]"
+      DTS:CreationName=""
+      DTS:DTSID="{59D14D94-60B8-4CCD-9FB9-73A54B94D128}"
+      DTS:From="Package\Run Load_DimCustomer"
+      DTS:LogicalAnd="True"
+      DTS:ObjectName="{59D14D94-60B8-4CCD-9FB9-73A54B94D128}"
+      DTS:To="Package\Run Load_DimProduct" />
+    <DTS:PrecedenceConstraint
+      DTS:refId="Package.PrecedenceConstraints[{75ECF03A-4F9A-4E95-BEC3-98F0CD0A339F\}]"
+      DTS:CreationName=""
+      DTS:DTSID="{75ECF03A-4F9A-4E95-BEC3-98F0CD0A339F}"
+      DTS:From="Package\Run Load_DimDate"
+      DTS:LogicalAnd="True"
+      DTS:ObjectName="{75ECF03A-4F9A-4E95-BEC3-98F0CD0A339F}"
+      DTS:To="Package\Run Load_DimCustomer" />
+    <DTS:PrecedenceConstraint
+      DTS:refId="Package.PrecedenceConstraints[{A1A921F4-F5B1-4FA5-B78D-A4CA8D716E77\}]"
+      DTS:CreationName=""
+      DTS:DTSID="{A1A921F4-F5B1-4FA5-B78D-A4CA8D716E77}"
+      DTS:From="Package\Run Load_FactSales"
+      DTS:LogicalAnd="True"
+      DTS:ObjectName="{A1A921F4-F5B1-4FA5-B78D-A4CA8D716E77}"
+      DTS:To="Package\Run Load_FactGL" />
+    <DTS:PrecedenceConstraint
+      DTS:refId="Package.PrecedenceConstraints[{EF5F97CC-1BC6-43F0-AC52-281491B18932\}]"
+      DTS:CreationName=""
+      DTS:DTSID="{EF5F97CC-1BC6-43F0-AC52-281491B18932}"
+      DTS:From="Package\Run Load_DimProduct"
+      DTS:LogicalAnd="True"
+      DTS:ObjectName="{EF5F97CC-1BC6-43F0-AC52-281491B18932}"
+      DTS:To="Package\Run Load_FactSales" />
+  </DTS:PrecedenceConstraints>
+</DTS:Executable>

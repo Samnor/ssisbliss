@@ -1,0 +1,72 @@
+<?xml version="1.0"?>
+<DTS:Executable xmlns:DTS="www.microsoft.com/SqlServer/Dts"
+  DTS:refId="Package"
+  DTS:CreationDate="12/3/2026 1:01:32 PM"
+  DTS:CreationName="Microsoft.Package"
+  DTS:CreatorComputerName="LAB"
+  DTS:CreatorName="LAB"
+  DTS:DTSID="{D4EEF984-049B-4F59-AF0C-782CC3937821}"
+  DTS:ExecutableType="Microsoft.Package"
+  DTS:LastModifiedProductVersion="15.0.4470.1"
+  DTS:LocaleID="1033"
+  DTS:ObjectName="Clean_Product"
+  DTS:ProtectionLevel="0"
+  DTS:VersionGUID="{75F76E62-0273-4A5C-A7AD-EB345C85A0F4}">
+  <DTS:Property
+    DTS:Name="PackageFormatVersion">8</DTS:Property>
+  <DTS:ConnectionManagers>
+    <DTS:ConnectionManager
+      DTS:refId="Package.ConnectionManagers[MOCK_ODS]"
+      DTS:CreationName="OLEDB"
+      DTS:DTSID="{88CB2744-03BE-46DC-8BEF-693D1C0005F6}"
+      DTS:ObjectName="MOCK_ODS">
+      <DTS:ObjectData>
+        <DTS:ConnectionManager
+          DTS:ConnectionString="Data Source=localhost,14331;Initial Catalog=MOCK_ODS;Provider=MSOLEDBSQL;Integrated Security=SSPI;" />
+      </DTS:ObjectData>
+    </DTS:ConnectionManager>
+  </DTS:ConnectionManagers>
+  <DTS:Variables />
+  <DTS:Executables>
+    <DTS:Executable
+      DTS:refId="Package\SQL 1"
+      DTS:CreationName="Microsoft.ExecuteSQLTask"
+      DTS:DTSID="{0388095E-A7A9-47F6-A6FE-81B8F356F740}"
+      DTS:ExecutableType="Microsoft.ExecuteSQLTask"
+      DTS:LocaleID="-1"
+      DTS:ObjectName="SQL 1"
+      DTS:ThreadHint="0">
+      <DTS:Variables />
+      <DTS:ObjectData>
+        <SQLTask:SqlTaskData
+          SQLTask:Connection="{88CB2744-03BE-46DC-8BEF-693D1C0005F6}"
+          SQLTask:SqlStatementSource="TRUNCATE TABLE dbo.Product" xmlns:SQLTask="www.microsoft.com/sqlserver/dts/tasks/sqltask" />
+      </DTS:ObjectData>
+    </DTS:Executable>
+    <DTS:Executable
+      DTS:refId="Package\SQL 2"
+      DTS:CreationName="Microsoft.ExecuteSQLTask"
+      DTS:DTSID="{3DA99BD2-752B-48F6-BA9C-674DF5B78DB9}"
+      DTS:ExecutableType="Microsoft.ExecuteSQLTask"
+      DTS:LocaleID="-1"
+      DTS:ObjectName="SQL 2"
+      DTS:ThreadHint="0">
+      <DTS:Variables />
+      <DTS:ObjectData>
+        <SQLTask:SqlTaskData
+          SQLTask:Connection="{88CB2744-03BE-46DC-8BEF-693D1C0005F6}"
+          SQLTask:SqlStatementSource="SELECT Sku, Name, ISNULL(Category, N'Unknown') AS Category, ListPrice, Discontinued INTO #p FROM MOCK_STAGE.dbo.Product WHERE Sku IS NOT NULL; INSERT INTO dbo.Product (Sku, Name, Category, ListPrice, CurrentPrice, Discontinued) SELECT p.Sku, p.Name, p.Category, p.ListPrice, pr.Price, p.Discontinued FROM #p p LEFT JOIN MOCK_STAGE.dbo.Price pr ON pr.Sku = p.Sku AND pr.ValidFrom = (SELECT MAX(x.ValidFrom) FROM MOCK_STAGE.dbo.Price x WHERE x.Sku = p.Sku)" xmlns:SQLTask="www.microsoft.com/sqlserver/dts/tasks/sqltask" />
+      </DTS:ObjectData>
+    </DTS:Executable>
+  </DTS:Executables>
+  <DTS:PrecedenceConstraints>
+    <DTS:PrecedenceConstraint
+      DTS:refId="Package.PrecedenceConstraints[{945ED34C-993D-406C-9296-35C2C0807A0D\}]"
+      DTS:CreationName=""
+      DTS:DTSID="{945ED34C-993D-406C-9296-35C2C0807A0D}"
+      DTS:From="Package\SQL 1"
+      DTS:LogicalAnd="True"
+      DTS:ObjectName="{945ED34C-993D-406C-9296-35C2C0807A0D}"
+      DTS:To="Package\SQL 2" />
+  </DTS:PrecedenceConstraints>
+</DTS:Executable>

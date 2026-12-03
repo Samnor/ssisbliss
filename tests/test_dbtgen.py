@@ -254,3 +254,19 @@ def test_the_mock_estate_as_a_dbt_project(capsys, mock, tmp_path):
     assert code == 2 and "--force" in doc["error"]
     code, doc = run(capsys, *args, "--force")
     assert code == 0
+
+
+def test_the_packages_ssis_saved_give_the_same_project(capsys, mock, tmp_path):
+    """lab/mock-packages: the mock estate's packages as the SSIS object model built and saved them in the lab
+    (lab.py mock), with lineage ids, paths and column mappings. They give the project the mock's files give."""
+    saved = Path(__file__).resolve().parents[1] / "lab" / "mock-packages"
+    if not saved.is_dir():
+        pytest.skip("lab/mock-packages is only in the repository")
+    projects = {}
+    for name, folder in (("files", mock / "ssis"), ("saved", saved)):
+        out = tmp_path / name
+        code, doc = run(capsys, "migrate-dbt", "--dir", str(folder), "--sql", str(mock / "sql"),
+                        "--map", "MOCK_DW_ARCHIVE=gold/history", "--out", str(out), "--name", "mock_estate")
+        assert code == 0, doc
+        projects[name] = {p.relative_to(out).as_posix(): p.read_text() for p in out.rglob("*") if p.is_file()}
+    assert projects["saved"] == projects["files"]

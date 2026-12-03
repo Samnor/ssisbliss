@@ -1,0 +1,47 @@
+<?xml version="1.0"?>
+<DTS:Executable xmlns:DTS="www.microsoft.com/SqlServer/Dts"
+  DTS:refId="Package"
+  DTS:CreationDate="12/3/2026 1:01:32 PM"
+  DTS:CreationName="Microsoft.Package"
+  DTS:CreatorComputerName="LAB"
+  DTS:CreatorName="LAB"
+  DTS:DTSID="{5E50E041-1A70-4093-A337-CB3AAD434901}"
+  DTS:ExecutableType="Microsoft.Package"
+  DTS:LastModifiedProductVersion="15.0.4470.1"
+  DTS:LocaleID="1033"
+  DTS:ObjectName="Load_DimProduct"
+  DTS:ProtectionLevel="0"
+  DTS:VersionGUID="{A9C3678B-836B-46F3-A43A-4BA0F1512AF4}">
+  <DTS:Property
+    DTS:Name="PackageFormatVersion">8</DTS:Property>
+  <DTS:ConnectionManagers>
+    <DTS:ConnectionManager
+      DTS:refId="Package.ConnectionManagers[MOCK_DW]"
+      DTS:CreationName="OLEDB"
+      DTS:DTSID="{7AB1E8F7-BCEE-4017-B3CF-F38919236661}"
+      DTS:ObjectName="MOCK_DW">
+      <DTS:ObjectData>
+        <DTS:ConnectionManager
+          DTS:ConnectionString="Data Source=localhost,14331;Initial Catalog=MOCK_DW;Provider=MSOLEDBSQL;Integrated Security=SSPI;" />
+      </DTS:ObjectData>
+    </DTS:ConnectionManager>
+  </DTS:ConnectionManagers>
+  <DTS:Variables />
+  <DTS:Executables>
+    <DTS:Executable
+      DTS:refId="Package\SQL 1"
+      DTS:CreationName="Microsoft.ExecuteSQLTask"
+      DTS:DTSID="{3920D1D8-5DDE-4D7F-AC62-B78DA30C6129}"
+      DTS:ExecutableType="Microsoft.ExecuteSQLTask"
+      DTS:LocaleID="-1"
+      DTS:ObjectName="SQL 1"
+      DTS:ThreadHint="0">
+      <DTS:Variables />
+      <DTS:ObjectData>
+        <SQLTask:SqlTaskData
+          SQLTask:Connection="{7AB1E8F7-BCEE-4017-B3CF-F38919236661}"
+          SQLTask:SqlStatementSource="MERGE dbo.DimProduct AS t USING (SELECT Sku, Name, Category, CurrentPrice FROM MOCK_ODS.dbo.Product) AS s ON t.Sku = s.Sku WHEN MATCHED AND (t.Name &lt;&gt; s.Name OR t.Category &lt;&gt; s.Category) THEN UPDATE SET Name = s.Name, Category = s.Category, CurrentPrice = s.CurrentPrice WHEN NOT MATCHED BY TARGET THEN INSERT (Sku, Name, Category, CurrentPrice) VALUES (s.Sku, s.Name, s.Category, s.CurrentPrice);" xmlns:SQLTask="www.microsoft.com/sqlserver/dts/tasks/sqltask" />
+      </DTS:ObjectData>
+    </DTS:Executable>
+  </DTS:Executables>
+</DTS:Executable>

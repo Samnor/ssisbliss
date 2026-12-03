@@ -304,9 +304,14 @@ key. A `datetime` that passes through Delta is kept to the millisecond. A `datet
 there, not in the Warehouse. The chain from SQL Server through Delta to the endpoint changes no value that the
 loads above it read.
 
+**2026-12-03, packages as SSIS saves them.** `lab/lab.py mock` now keeps the packages that the SSIS object
+model built and saved in the lab, in `lab/mock-packages/`. They have lineage ids, paths, error dispositions and
+each destination's column mapping. `migrate-dbt` gives the same project from them, file for file, as from the
+mock's own files. Built on fabricsim, that project gives the answer key's rows in all 30 tables. The lab run gave
+the same answer key as before: 21 of 21 executions succeeded, and only the run's times and ids differ.
+`tests/test_dbtgen.py` keeps both readings equal.
+
 Next, and still without Fabric:
-- The mock's packages as SSIS saves them: `lab/lab.py mock` keeps the built `.ispac` files, so `migrate-dbt`
-  reads lineage ids and column mappings from real packages, not only from the mock's files.
 - Spark SQL for dbt-fabricspark, where silver and gold are Lakehouses.
 - T-SQL that the Warehouse does not support, found in every model, not only the rewrites `migrate-dbt` knows:
   the simulator accepts what SQL Server accepts.
