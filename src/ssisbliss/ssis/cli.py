@@ -16,6 +16,7 @@ from .commands.about import GUIDE_TOPICS, cmd_commands, cmd_guide
 from .commands.common import Reply, _catalog  # noqa: F401 - _catalog: used by lab tools
 from .commands.deploys import (cmd_activity, cmd_build, cmd_deploy_packages, cmd_deploy_project, cmd_pull,
                                cmd_remove_packages, cmd_rollback, cmd_status, cmd_strays)
+from .commands.migrate import cmd_migrate_layers
 from .commands.read import cmd_deps, cmd_executions, cmd_health, cmd_inspect, cmd_outline, cmd_slow, cmd_versions
 from .commands.skill import cmd_install_skill, skill_text  # noqa: F401 - skill_text: used by the climb
 from .commands.sqlcode import _oledb_providers, cmd_format, cmd_lint, cmd_sql_diff  # noqa: F401 - lab tools
@@ -128,6 +129,32 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--format", choices=["json", "mermaid", "dot"], default="json",
                    help="mermaid and dot print the graph as text (the JSON has the Mermaid too)")
     s.set_defaults(fn=cmd_deps)
+
+    what = ("migration to Microsoft Fabric: how the estate's databases map onto a medallion (bronze, silver, gold), "
+            "with each database's role from what its packages do, the Fabric item it becomes, and the checks the "
+            "mapping leads to (name collisions, copies no longer needed, layer skips, control tables, scripts)")
+    s = sub.add_parser("migrate-layers", help=what, description=what + ". Read-only. Reads every SSIS project below "
+                       "--dir (default here), or every project deployed to --env/--server. The estate's own choices "
+                       "live in the [migration] section of ssisbliss.toml (docs/fabric-adapt.md).")
+    s.add_argument("--dir", action="append", default=[], help="a folder with SSIS project folders, or one project "
+                   "folder; repeatable")
+    target(s, project=False, required=False)
+    s.add_argument("--map", action="append", default=[], metavar="DATABASE=LAYER[/SCHEMA]",
+                   help="put a database in a layer yourself: bronze, silver, gold, meta, serving, source or archive, "
+                        "optionally with the schema its tables get (repeatable; over [migration.map] in ssisbliss.toml)")
+    s.add_argument("--transform", choices=["dbt", "none"],
+                   help="what builds silver and gold: dbt Core (default) or pipelines and notebooks")
+    s.add_argument("--dbt-adapter", choices=["fabric", "fabricspark"],
+                   help="dbt-fabric: silver and gold in Warehouses (default); dbt-fabricspark: in Lakehouses")
+    s.add_argument("--gold", choices=["warehouse", "lakehouse"],
+                   help="with --transform none: the Fabric item for gold (default: Warehouse when most loads into "
+                        "gold are T-SQL)")
+    s.add_argument("--tables", action="store_true", help="also list every table with the Fabric table (and dbt "
+                   "source, model or snapshot) it becomes")
+    s.add_argument("--format", choices=["json", "mermaid", "toml"], default="json",
+                   help="mermaid: the databases grouped by layer; toml: the mapping as a [migration] section to review "
+                        "and keep in ssisbliss.toml")
+    s.set_defaults(fn=cmd_migrate_layers)
 
     from ..agent.cli import troubleshooting_help
     what = "recent executions; for failures: the failing task, its messages and what it runs"

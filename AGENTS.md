@@ -1,5 +1,9 @@
 # Working on ssisbliss
 
+**Planning a migration of your own SQL Server estate to Microsoft Fabric?** Start at
+[docs/fabric-adapt.md](docs/fabric-adapt.md): set up, read the estate, pin the mapping in `ssisbliss.toml`, decide
+with the people who know the estate, and change code only for patterns that recur.
+
 A Python CLI for SSIS catalogs and SQL Agent, used by people and LLM agents. Run tests with
 `.venv/bin/python -m pytest -q`, about 30 seconds; the model checker and the climb's scenarios (slow, about
 two minutes more) run with `-m "slow or not slow"`, as CI does. Run the tool with `.venv/bin/ssisbliss`. Add a CHANGELOG.md line under

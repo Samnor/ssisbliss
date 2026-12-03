@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- `ssisbliss migrate-layers`: the first tool for migrating to Microsoft Fabric. It reads every SSIS project below
+  `--dir` (or every deployed project with `--env`) and maps the estate's databases onto a medallion. Each database
+  gets a role from what its packages do, not from its name: source, landing, copy, cleansing, dimensional, mart,
+  export, control or archive. The role decides the layer (bronze, silver, gold, meta or serving) and the Fabric item
+  (Lakehouse for bronze and silver; gold is a Warehouse when most of its loads are T-SQL). A database is never put
+  below a layer it loads from. The checks name what the mapping leads to: tables that would get one name in one
+  item, copy packages that are no longer needed, loads that skip a layer, go backwards or bypass the core
+  warehouse, loads that read control tables, and Script or Execute Process tasks to rewrite. `--map DB=LAYER[/SCHEMA]`
+  moves a database, `--tables` lists every table's Fabric name, `--format mermaid` draws the layers. See
+  [docs/fabric-migration.md](docs/fabric-migration.md).
+- `migrate-layers` plans for dbt Core by default. Bronze is a Lakehouse loaded by pipelines and read by dbt as
+  sources. Silver and gold are built by dbt-fabric in Warehouses (`--dbt-adapter fabricspark`: Lakehouses;
+  `--transform none`: no dbt). `--tables` gives each silver or gold table its model or snapshot: an SCD component
+  becomes a snapshot, a MERGE or a watermark load an incremental model, an unchanged copy a view. New checks:
+  `needs_landing` (a silver or gold load reads a source system, which must be landed in bronze first) and
+  `dbt_name_collision` (model names are unique across a dbt project).
+- An estate's own choices live in the `[migration]` section of `ssisbliss.toml`: item names, roles, layers and
+  schemas, excluded databases, the dbt adapter, and the name patterns for archives and dimensions.
+  `--format toml` writes the inferred mapping as that section, every role pinned with its evidence. Unknown keys
+  and values are refused with what is accepted. [docs/fabric-adapt.md](docs/fabric-adapt.md) is the guide for an
+  agent that clones the repository to tailor the migration to its own estate. A role decided only by a name is
+  written commented out, so it stays `unsure` until someone confirms it. A database that no package loads, put in
+  a layer (an archive into gold), gets the finding `one_time_load` and is read by dbt as a source.
 - `ssisbliss deps PACKAGE`: how packages connect, from one. The packages it depends on and that depend on
   it (Execute Package calls, tables one writes and another reads in Execute SQL tasks and data flows),
   followed link by link through the project, from your files or the deployed project (`--env`). JSON with

@@ -1,0 +1,253 @@
+"""ssisbliss migrate-layers: an estate with more layers than a medallion, mapped onto one in Fabric."""
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+CLIMB = Path(__file__).resolve().parents[1] / "climb"
+if not CLIMB.is_dir():   # the source archive ships the package's tests, not the climb
+    pytest.skip("climb/ is only in the repository", allow_module_level=True)
+sys.path.insert(0, str(CLIMB))
+import estatecases as E  # noqa: E402
+
+from ssisbliss.ssis import cli  # noqa: E402
+from ssisbliss.ssis.layers import statement_shape  # noqa: E402
+
+
+
+@pytest.fixture(autouse=True)
+def no_user_config(monkeypatch, tmp_path):
+    """No ssisbliss.toml from the developer's machine: run where none is found."""
+    monkeypatch.setenv("SSISBLISS_CONFIG", str(tmp_path / "no-user-config.toml"))
+    monkeypatch.chdir(tmp_path)
+
+
+def items(doc):
+    return {e["layer"]: (e["item"], e["kind"]) for e in doc["layers"] if "item" in e}
+
+
+def run(capsys, *argv):
+    code = cli.main(list(argv))
+    out = capsys.readouterr().out
+    return code, (json.loads(out) if out.startswith("{") else out)
+
+
+def by_db(doc):
+    return {d["database"]: d for d in doc["databases"]}
+
+
+def kinds(doc, kind):
+    return [f for f in doc["findings"] if f["kind"] == kind]
+
+
+@pytest.mark.parametrize("names", [E.DEFAULT, E.RENAMED], ids=["lab names", "names that say nothing"])
+def test_roles_come_from_what_the_packages_do(capsys, tmp_path, names):
+    base = E.build(tmp_path, names)
+    code, doc = run(capsys, "migrate-layers", "--dir", str(base))
+    assert code == 0 and doc["ok"]
+    got = {db: (d["role"], d["layer"]) for db, d in by_db(doc).items()}
+    assert got == {names[db].lower(): want for db, want in E.EXPECTED.items()}
+    assert items(doc)["silver"] == ("wh_silver", "warehouse") and items(doc)["gold"] == ("wh_gold", "warehouse")
+    assert items(doc)["bronze"] == ("lh_bronze", "lakehouse")   # dbt-fabric: bronze is loaded by pipelines
+    assert doc["settings"] == {"from": "defaults", "transform": "dbt", "dbt_adapter": "fabric"}
+    assert by_db(doc)[names["GOLD_SALES"].lower()]["target"] == "wh_gold." + \
+        names["GOLD_SALES"].lower().removeprefix(names["GOLD"].lower() + "_")   # a mart gets a schema in gold
+    assert by_db(doc)[names["GOLD_ARCHIVE"].lower()]["unsure"]   # told from a source system by its name only
+
+
+def test_the_checks_name_what_the_mapping_leads_to(capsys, tmp_path):
+    code, doc = run(capsys, "migrate-layers", "--dir", str(E.build(tmp_path)))
+    assert code == 0
+    assert sorted(f["package"] for f in kinds(doc, "redundant_copy")) == [
+        "BRONZE/Import_Customer.dtsx", "BRONZE/Import_Price.dtsx", "BRONZE/Import_SalesOrder.dtsx"]
+    collisions = kinds(doc, "name_collision")
+    assert {f["target"] for f in collisions} == {"lh_bronze.dbo.customer", "lh_bronze.dbo.salesorder"}
+    assert all("copy of the other" in f["message"] for f in collisions)
+    assert [(f["package"], f["tables"]) for f in kinds(doc, "layer_skip")] == [
+        ("GOLD/Dim_Product.dtsx", ["bronze.dbo.product"])]
+    landing = {(f["package"], tuple(f["tables"])) for f in kinds(doc, "needs_landing")}
+    assert landing == {("SILVER/Stage_Ledger.dtsx", ("erp.dbo.glentry",)),
+                       ("GOLD_FINANCE/Budget.dtsx", ("gold_archive.dbo.factledgerhistory",))}
+    assert all("source()" in f["suggestion"] for f in kinds(doc, "needs_landing"))
+    assert "--map gold_archive=gold/history" in kinds(doc, "needs_landing")[0]["suggestion"]
+    assert [f["package"] for f in kinds(doc, "bypasses_core")] == ["GOLD_FINANCE/Budget.dtsx"]
+    assert [(f["package"], f["tables"]) for f in kinds(doc, "control_dependency")] == [
+        ("BRONZE_API/Load_SalesOrder.dtsx", ["control.dbo.watermark"])]
+    assert [f["package"] for f in kinds(doc, "scripted")] == ["BRONZE_API/Fetch_Prices.dtsx"]
+    assert not kinds(doc, "backwards") and not kinds(doc, "unknown_database")
+    assert "3 copy packages are not needed" in doc["summary"]
+    assert doc["mermaid"].startswith("flowchart LR") and 'subgraph bronze["bronze"]' in doc["mermaid"]
+
+
+def test_map_moves_a_database_and_tables_lists_the_targets(capsys, tmp_path):
+    base = E.build(tmp_path)
+    code, doc = run(capsys, "migrate-layers", "--dir", str(base), "--map", "GOLD_ARCHIVE=gold/history", "--tables")
+    assert code == 0
+    archive = by_db(doc)["gold_archive"]
+    assert (archive["layer"], archive["target"], archive["mapped"]) == ("gold", "wh_gold.history", "--map")
+    targets = {t["source"]: t["target"] for t in doc["tables"]}
+    assert targets["gold_archive.dbo.factledgerhistory"] == "wh_gold.history.factledgerhistory"
+    (once,) = kinds(doc, "one_time_load")      # no package loads the archive: it is copied once, read as a source
+    assert once["database"] == "gold_archive" and "wh_gold.history" in once["message"]
+    assert archive["dbt"]["sources"] == "gold_archive"
+    assert {t["source"]: t.get("dbt") for t in doc["tables"]}["gold_archive.dbo.factledgerhistory"] == {
+        "source": "source('gold_archive', 'factledgerhistory')"}
+    assert not [f for f in kinds(doc, "needs_landing") if "gold_archive" in f["message"]]
+    assert targets["control.dbo.watermark"] == "meta.dbo.watermark"
+    assert targets["bronze_api.dbo.priceraw"] == "lh_bronze.dbo.priceraw"
+    code, doc = run(capsys, "migrate-layers", "--dir", str(base), "--map", "NOPE=gold")
+    assert code == 2 and "nope" in doc["error"] and "gold_sales" in doc["error"]
+    code, doc = run(capsys, "migrate-layers", "--dir", str(base), "--map", "gold=platinum")
+    assert code == 2 and "bronze, silver, gold" in doc["error"]
+    code, text = run(capsys, "migrate-layers", "--dir", str(base), "--format", "mermaid")
+    assert code == 0 and text.startswith("flowchart LR")
+
+
+def _estate(tmp_path, projects):
+    for project, pkgs in projects.items():
+        d = tmp_path / "estate" / project
+        d.mkdir(parents=True)
+        for name, tasks in pkgs.items():
+            (d / f"{name}.dtsx").write_bytes(E.package(name, tasks))
+    return tmp_path / "estate"
+
+
+def test_a_layer_is_lifted_to_the_highest_layer_it_loads_from(capsys, tmp_path):
+    src, dst = "Microsoft.OLEDBSource", "Microsoft.OLEDBDestination"
+    base = _estate(tmp_path, {
+        "RAW": {"Load": [("sql", "RAW", "INSERT INTO dbo.A (x) SELECT x FROM ERP.dbo.A")]},
+        "CORE": {"Dim": [("sql", "CORE", "MERGE dbo.DimA AS t USING (SELECT x FROM RAW.dbo.A) AS s ON t.x = s.x "
+                                         "WHEN NOT MATCHED THEN INSERT (x) VALUES (s.x);")]},
+        # transforms, so cleansing (silver), but reads gold as well as bronze: it cannot sit below gold
+        "MIXED": {"Join": [("sql", "MIXED", "INSERT INTO dbo.B (x, y) SELECT a.x, d.x FROM RAW.dbo.A a "
+                                            "JOIN CORE.dbo.DimA d ON d.x = a.x WHERE a.x > 0")],
+                  "Copy": [("flow", [(src, "MIXED", "[dbo].[B]"), ("Microsoft.Lookup",), (dst, "MIXED", "[dbo].[C]")])]},
+    })
+    code, doc = run(capsys, "migrate-layers", "--dir", str(base))
+    assert code == 0
+    mixed = by_db(doc)["mixed"]
+    assert (mixed["role"], mixed["layer"]) == ("cleansing", "gold") and "silver" in mixed["lifted"]
+    # a database put below a layer it reads, by --map, is a backwards read
+    code, doc = run(capsys, "migrate-layers", "--dir", str(base), "--map", "MIXED=bronze")
+    assert [f["package"] for f in kinds(doc, "backwards")] == ["MIXED/Join.dtsx"]
+
+
+def test_a_collision_between_different_tables_suggests_a_schema_and_gold_follows_the_loads(capsys, tmp_path):
+    src, dst = "Microsoft.OLEDBSource", "Microsoft.OLEDBDestination"
+    base = _estate(tmp_path, {
+        "API": {"Load": [("flow", [(src, "CRM", "[dbo].[Customer]"), (dst, "API", "[dbo].[Customer]")])]},
+        "FILES": {"Load": [("flow", [("Microsoft.FlatFileSource", "customers"), (dst, "FILES", "[dbo].[Customer]")])]},
+        "DW": {"Dim": [("flow", [(src, "API", "[dbo].[Customer]"), ("Microsoft.SCD", "DW"),
+                                 (dst, "DW", "[dbo].[DimCustomer]")])]},
+    })
+    code, doc = run(capsys, "migrate-layers", "--dir", str(base))
+    assert code == 0
+    (c,) = kinds(doc, "name_collision")
+    assert c["tables"] == ["api.dbo.customer", "files.dbo.customer"] and "--map api=bronze/api" in c["suggestion"]
+    assert any("--map api=bronze/api" in n for n in doc["next"])
+    code, doc = run(capsys, "migrate-layers", "--dir", str(base), "--transform", "none")
+    assert items(doc)["gold"] == ("lh_gold", "lakehouse")     # without dbt: gold follows its loads (data flows)
+    code, doc = run(capsys, "migrate-layers", "--dir", str(base), "--transform", "none", "--gold", "warehouse",
+                    "--map", "api=bronze/api")
+    assert items(doc)["gold"] == ("wh_gold", "warehouse") and not kinds(doc, "name_collision")
+
+
+@pytest.mark.parametrize("sql, shape", [
+    ("INSERT INTO dbo.A (x, y) SELECT x, y FROM dbo.B", "copy"),
+    ("INSERT INTO dbo.A (x) SELECT b.x AS x FROM dbo.B AS b", "copy"),
+    ("INSERT INTO dbo.A (x) SELECT x FROM dbo.B WHERE x > 0", "transform"),
+    ("INSERT INTO dbo.A (x) SELECT b.x FROM dbo.B b JOIN dbo.C c ON c.x = b.x", "transform"),
+    ("INSERT INTO dbo.A (x) SELECT UPPER(x) FROM dbo.B", "transform"),
+    ("INSERT INTO dbo.A (d, n) SELECT d, SUM(n) FROM dbo.B GROUP BY d", "aggregate"),
+    ("INSERT dbo.Log (p, n) VALUES (N'x', 0)", "log"),
+    ("INSERT INTO dbo.Log (p, n) SELECT N'x', COUNT(*) FROM dbo.B", "log"),
+    ("UPDATE dbo.Watermark SET Last = GETDATE() WHERE T = 'A'", "log"),
+    ("UPDATE dbo.A SET x = b.x FROM dbo.A a JOIN dbo.B b ON b.id = a.id", "transform"),
+    ("MERGE dbo.A AS t USING dbo.B AS s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id);", "merge"),
+    ("SELECT x INTO dbo.A FROM dbo.B", "copy"),
+    ("INSERT INTO dbo.A (x) WITH c AS (SELECT x FROM dbo.B WHERE x > 0) SELECT x FROM c", "transform"),
+    ("WITH c AS (SELECT x FROM dbo.B WHERE x > 0) INSERT INTO dbo.A (x) SELECT x FROM c", "transform"),
+    ("DELETE FROM dbo.A WHERE x = 1", None),
+    ("TRUNCATE TABLE dbo.A", None),
+])
+def test_statement_shapes(sql, shape):
+    import sqlglot
+    (tree,) = sqlglot.parse(sql, dialect="tsql")
+    assert statement_shape(tree) == shape
+
+
+def test_the_toml_pins_the_mapping_and_ssisbliss_toml_is_read_back(capsys, tmp_path):
+    """--format toml writes a [migration] section; kept in ssisbliss.toml, the same mapping comes back from it,
+    and its edits win over the evidence."""
+    import tomllib
+    base = E.build(tmp_path)
+    code, text = run(capsys, "migrate-layers", "--dir", str(base), "--format", "toml")
+    assert code == 0
+    section = tomllib.loads(text)["migration"]
+    assert section["roles"]["bronze_api"] == "landing" and section["map"]["gold_sales"] == "gold/sales"
+    assert '# "gold_archive" = "archive"' in text            # decided by its name: left for someone to confirm
+    code, before = run(capsys, "migrate-layers", "--dir", str(base))
+    (tmp_path / "ssisbliss.toml").write_text(text)
+    code, after = run(capsys, "migrate-layers", "--dir", str(base))
+    assert code == 0 and after["settings"]["from"].endswith("ssisbliss.toml")
+    assert "no [migration] section" in before["note"] and "no [migration] section" not in after.get("note", "")
+    assert [(d["database"], d["role"], d["layer"], d.get("target")) for d in after["databases"]] == \
+        [(d["database"], d["role"], d["layer"], d.get("target")) for d in before["databases"]]
+    # the estate's own decisions: an archive that is a source system, a database left out, other item names
+    edited = (text.replace('# "gold_archive" = "archive"', '"gold_archive" = "source"')
+              .replace("exclude = []", 'exclude = ["audit"]').replace('gold = "wh_gold"', 'gold = "wh_core"'))
+    (tmp_path / "ssisbliss.toml").write_text(edited)
+    code, doc = run(capsys, "migrate-layers", "--dir", str(base))
+    archive = by_db(doc)["gold_archive"]
+    assert (archive["role"], archive["layer"], archive.get("unsure")) == ("source", "source", None)
+    assert archive["evidence"][0] == "set in [migration.roles]" and by_db(doc)["audit"]["layer"] == "excluded"
+    assert by_db(doc)["audit"]["mapped"] == "[migration.exclude]"
+    assert items(doc)["gold"] == ("wh_core", "warehouse") and by_db(doc)["gold_sales"]["target"] == "wh_core.sales"
+
+
+@pytest.mark.parametrize("section, words", [
+    ('[migration]\ntransfrom = "dbt"\n', ["unknown keys transfrom", "transform"]),
+    ('[migration.roles]\nerp = "sourcesystem"\n', ["roles.erp", "landing, copy"]),
+    ('[migration.dbt]\nadapter = "synapse"\n', ["dbt.adapter", "fabric, fabricspark"]),
+    ('[migration.items]\nplatinum = "x"\n', ["platinum", "bronze, silver, gold and meta"]),
+    ('[migration.names]\narchive = "("\n', ["names.archive", "regular expression"]),
+])
+def test_a_wrong_setting_is_refused_with_what_it_takes(capsys, tmp_path, section, words):
+    base = E.build(tmp_path)
+    (tmp_path / "ssisbliss.toml").write_text(section)
+    code, doc = run(capsys, "migrate-layers", "--dir", str(base))
+    assert code == 2 and all(w in doc["error"] for w in words), doc["error"]
+
+
+def test_dbt_models_follow_the_loads(capsys, tmp_path):
+    base = E.build(tmp_path)
+    code, doc = run(capsys, "migrate-layers", "--dir", str(base), "--tables")
+    dbt = {t["source"]: t.get("dbt") for t in doc["tables"]}
+    assert dbt["bronze_api.dbo.customer"] == {"source": "source('bronze_api', 'customer')"}
+    assert dbt["gold.dbo.dimcustomer"]["snapshot"] == "snapshots/gold/gold/dimcustomer.sql"   # the SCD component
+    assert dbt["gold.dbo.factsalesorder"]["materialized"] == "incremental"                 # MERGE
+    assert dbt["gold_sales.dbo.salesdaily"] == {"model": "models/gold/sales/salesdaily.sql", "name": "salesdaily",
+                                               "materialized": "table", "why": "rebuilt from what it reads"}
+    assert dbt["control.dbo.watermark"] is None and by_db(doc)["control"]["dbt"]["how"].startswith("watermarks")
+    assert by_db(doc)["bronze_api"]["dbt"]["sources"] == "bronze_api"
+    assert "is_incremental()" in kinds(doc, "control_dependency")[0]["suggestion"]
+    # dbt-fabricspark: silver and gold are Lakehouses
+    code, doc = run(capsys, "migrate-layers", "--dir", str(base), "--dbt-adapter", "fabricspark")
+    assert items(doc)["silver"] == ("lh_silver", "lakehouse") and items(doc)["gold"] == ("lh_gold", "lakehouse")
+    # without dbt there is no dbt plan
+    code, doc = run(capsys, "migrate-layers", "--dir", str(base), "--transform", "none", "--tables")
+    assert "dbt" not in by_db(doc)["silver"] and all("dbt" not in t for t in doc["tables"])
+
+
+def test_dbt_model_names_are_unique_across_schemas(capsys, tmp_path):
+    base = _estate(tmp_path, {
+        "RAW": {"Load": [("sql", "RAW", "INSERT INTO dbo.Customer (x) SELECT x FROM ERP.dbo.Customer WHERE x > 0")]},
+        "CLEAN": {"Load": [("sql", "CLEAN", "INSERT INTO dbo.Customer (x) SELECT UPPER(x) FROM RAW.dbo.Customer")]},
+        "CORE": {"Load": [("sql", "CORE", "MERGE dbo.Customer AS t USING (SELECT x FROM CLEAN.dbo.Customer) AS s "
+                                          "ON t.x = s.x WHEN NOT MATCHED THEN INSERT (x) VALUES (s.x);")]},
+    })
+    code, doc = run(capsys, "migrate-layers", "--dir", str(base))
+    (f,) = kinds(doc, "dbt_name_collision")
+    assert f["tables"] == ["clean.dbo.customer", "core.dbo.customer"] and "alias" in f["suggestion"]
+    assert not kinds(doc, "name_collision")          # different Fabric items: wh_silver and wh_gold

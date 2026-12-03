@@ -18,8 +18,12 @@ default, explicit plans, JSON output, and checks that refuse the dangerous cases
 | [`ssisbliss executions` / `outline`](docs/troubleshooting.md) | Why a package failed: the failing task, its error, its SQL or PowerShell/Python command, and the parameter values it ran with; what a package does, task by task |
 | [`ssisbliss activity` / `strays`](docs/ssis-deploy.md#who-else-is-working-on-it-activity) | Who else is working on a package, or on a package that depends on it (their branches, whose copy the server has, who ran it lately); deployed packages nobody has any more, and removing them safely |
 | [`ssisbliss deps`](docs/deps.md) | How packages connect, from one: the packages it depends on and that depend on it (Execute Package calls, tables one writes and another reads, with their database, across projects such as medallion layers), as JSON, Mermaid or Graphviz |
+| [`ssisbliss migrate-layers`](docs/fabric-migration.md) | Migration to Microsoft Fabric: how an estate with more layers than bronze, silver and gold maps onto a medallion; each database's role from what its packages do, the Lakehouse or Warehouse it becomes, and what the mapping leads to (name collisions, copies no longer needed, layer skips, control tables, scripts to rewrite) |
 | [`ssisbliss lint` / `format` / `sql-diff`](docs/lint.md) | Lint packages and their SQL; lay the SQL out readably (only whitespace and keyword case change); the SQL changes as a readable diff for a pull request, where git shows each statement as one long line |
 | [`ssisbliss jobs` / `chain` / `history`](docs/troubleshooting.md) | SQL Agent jobs and job chains: where the nightly chain is or where it broke, run history linked to SSIS executions |
+
+**Migrating to Microsoft Fabric** (medallion with dbt Core): an agent can clone this repository and tailor the
+migration to its own SQL Server estate by following [docs/fabric-adapt.md](docs/fabric-adapt.md).
 
 For AI agents, the recommended way is the included skill with the CLI: `ssisbliss install-skill`, and the
 agent runs `ssisbliss` in its shell. Agents score higher that way than over MCP, and with fewer steps. For
