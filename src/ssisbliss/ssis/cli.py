@@ -16,7 +16,7 @@ from .commands.about import GUIDE_TOPICS, cmd_commands, cmd_guide
 from .commands.common import Reply, _catalog  # noqa: F401 - _catalog: used by lab tools
 from .commands.deploys import (cmd_activity, cmd_build, cmd_deploy_packages, cmd_deploy_project, cmd_pull,
                                cmd_remove_packages, cmd_rollback, cmd_status, cmd_strays)
-from .commands.migrate import cmd_migrate_dbt, cmd_migrate_layers, cmd_migrate_verify
+from .commands.migrate import cmd_migrate_answer, cmd_migrate_dbt, cmd_migrate_layers, cmd_migrate_verify
 from .commands.read import cmd_deps, cmd_executions, cmd_health, cmd_inspect, cmd_outline, cmd_slow, cmd_versions
 from .commands.skill import cmd_install_skill, skill_text  # noqa: F401 - skill_text: used by the climb
 from .commands.sqlcode import _oledb_providers, cmd_format, cmd_lint, cmd_sql_diff  # noqa: F401 - lab tools
@@ -176,6 +176,27 @@ def parser() -> argparse.ArgumentParser:
                    "overwritten where the project has the same file)")
     s.set_defaults(fn=cmd_migrate_dbt, env=None, server=None, folder=None, transform=None, dbt_adapter=None,
                    gold=None)
+
+    what = "write an answer key from a test run of the estate: what the packages wrote, read back"
+    s = sub.add_parser("migrate-answer", help=what, description=what + ". Read-only: run the packages first, on a "
+                       "server with synthetic or masked data, then read every table of the estate's databases. Tables "
+                       "the packages write are kept with their rows, sorted (more than 1000 as a hash); a source "
+                       "system's or archive's only counted. Columns that change from run to run (the clock, NEWID(), "
+                       "a run's variables, defaults like SYSDATETIME()) are found in the loads and on the server, "
+                       "named and left out. migrate-verify checks a migration against the file.")
+    s.add_argument("--dir", action="append", default=[], help="the SSIS project folders (as for migrate-layers); "
+                   "or read the deployed projects with --server/--env and --folder")
+    target(s, project=False, required=False)
+    s.add_argument("--sql", action="append", default=[], metavar="DIR",
+                   help="the database project: its stored procedures are followed for the columns they set")
+    s.add_argument("--map", action="append", default=[], metavar="DATABASE=LAYER[/SCHEMA]", help="as for migrate-layers")
+    s.add_argument("--data-server", metavar="SERVER", help="the SQL Server the packages wrote to (default: --server)")
+    s.add_argument("--data-user", help="SQL login for --data-server; password from SSISBLISS_SQL_PASSWORD")
+    s.add_argument("--volatile", action="append", default=[], metavar="DATABASE.SCHEMA.TABLE=COLUMN[,COLUMN]",
+                   help="a column that changes from run to run which the loads do not show (repeatable)")
+    s.add_argument("--out", required=True, metavar="FILE", help="the answer key to write (JSON)")
+    s.add_argument("--force", action="store_true", help="write over --out")
+    s.set_defaults(fn=cmd_migrate_answer, transform=None, dbt_adapter=None, gold=None)
 
     what = "check a migrated estate's Fabric tables against an answer key of what the old loads wrote"
     s = sub.add_parser("migrate-verify", help=what, description=what + ". Read-only. The answer key comes from running "

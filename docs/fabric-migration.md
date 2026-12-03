@@ -148,6 +148,38 @@ Every model starts with the package and task that loaded the old table, and with
 - `draft`: some of the load could not be translated and is marked TODO. Examples: a Script component, a Union
   All, a variable in an expression, or a table outside the layers.
 
+## An answer key from your own estate: `ssisbliss migrate-answer`
+
+```bash
+ssisbliss migrate-answer --server test-sql --folder ETL --sql path/to/database-project --out answer.json
+ssisbliss migrate-answer --dir path/to/ssis --sql path/to/database-project --data-server test-sql --out answer.json
+```
+
+Run the packages first, on a test server with synthetic or masked data. The command then reads back what they
+wrote and changes nothing. Either form reads the packages: the first from the catalog, with each package's
+latest execution, and the second from files. It reads every table in the estate's databases:
+
+- A table the packages write is kept with its rows, sorted. Dates and times are kept as SQL Server writes them
+  (style 121). A table of more than 1000 rows is kept as a hash.
+- A source system's or an archive's table is kept as its row count only.
+
+A column that changes from run to run is volatile. The key names it and leaves it out, and `why` says how it
+was found:
+
+| Found in | Example |
+|---|---|
+| a default on the server | `LoggedAt DEFAULT SYSDATETIME()` |
+| a load that sets it from the clock or `NEWID()` | `INSERT ... SELECT ..., GETDATE()`, a Derived Column with `GETDATE()` or `@[System::StartTime]` |
+| a variable the load sets from the clock | `DECLARE @now datetime2 = SYSDATETIME(); ... ValidFrom = @now` |
+| a variable the load does not set | a procedure's parameter: it may be anything, so it is named with "check" |
+
+A variable the load sets from the data (`SELECT @max = MAX(Id) ...`) is not volatile. `--volatile
+DB.SCHEMA.TABLE=COLUMN` adds a column the loads do not show. `dated` names tables whose loads filter on the
+clock (`WHERE YEAR(d) = YEAR(GETDATE())`). Their rows depend on the day of the run, so compare a migration run
+on the same day. `not_mapped` lists tables the packages' loads do not show writing, such as one a procedure
+that was not followed writes; they are kept with their rows anyway. `missing` lists tables in the map that are
+not on the server.
+
 ## Verifying a migration: `ssisbliss migrate-verify`
 
 ```bash
@@ -185,7 +217,8 @@ Each entry records what a step taught us and what it means for the next one.
 | Name collisions in the target | schema decisions are made before tables are created in Fabric | built |
 | Layer skips and backwards reads | the medallion exceptions are known and decided up front, not found in testing | built |
 | Control tables apart from data | the meta store and pipeline parameters are designed from the estate | built |
-| An answer key from real SSIS | a migrated load is checked against what the old one wrote, row by row, without the old server | built: `lab/mock-answer.json` from `lab.py mock` |
+| An answer key from real SSIS | a migrated load is checked against what the old one wrote, row by row, without the old server | built: `lab/mock-answer.json` from `lab.py mock`; `migrate-answer` for your own estate |
+| Volatile columns from the estate | the columns a migration cannot reproduce (timestamps, run ids) are found in the loads and defaults, not listed by hand | built: `migrate-answer` finds the five the mock names by hand |
 | Fabric without Fabric | the translated loads run and are checked on a laptop: collation, types, row by row | built: `fabricsim/` with dbt-sqlserver; `migrate-verify` |
 | Comparing as data, not as types | surrogate keys, the seventh digit and `datetime` rounding are not reported as wrong, so what is reported is wrong | built: `migrate-verify` |
 | Loads in stored procedures, event handlers and temp tables | estates that load through procedures are mapped from the code that runs, not only from the package | built: `--sql` follows `EXEC` into the database project |
@@ -310,6 +343,17 @@ each destination's column mapping. `migrate-dbt` gives the same project from the
 mock's own files. Built on fabricsim, that project gives the answer key's rows in all 30 tables. The lab run gave
 the same answer key as before: 21 of 21 executions succeeded, and only the run's times and ids differ.
 `tests/test_dbtgen.py` keeps both readings equal.
+
+**2026-12-03, an answer key from the estate itself.** Until now the mock's own runner wrote the answer key,
+with its volatile columns listed by hand in the spec. `migrate-answer` read the same lab server and the deployed
+projects and wrote the same key. It has the same 44 tables, the same rows and hashes, and the same 21
+executions. It also found the same five volatile columns without being told them: three came from
+`SYSDATETIME()` defaults, and two came from `DECLARE @now = SYSDATETIME()` in the SCD procedure. It also named
+BudgetVsActual as a table whose rows depend on the day (`YEAR(GETDATE())`). Nothing in the spec says that, and
+the hand-made key does not say it either. `lab.py mock` now checks that both keys are the same on every run.
+Two things are learned. First, the volatile columns can be read from the estate itself, and a variable must be
+followed to what sets it. Second, a load that filters on the clock is the case to ask about in a workshop: no
+key holds what it would write on another day.
 
 Next, and still without Fabric:
 - Spark SQL for dbt-fabricspark, where silver and gold are Lakehouses.

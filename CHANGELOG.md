@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `ssisbliss migrate-answer`: writes an answer key from a test run of your own estate, for `migrate-verify`.
+  Run the packages on a server with synthetic or masked data, then the command reads back every table of the
+  estate's databases. It is read-only. It keeps the tables the packages write with their rows, and counts the
+  source and archive tables. It finds the columns that change from run to run and leaves them out, giving the
+  reason for each. It finds them in the loads (the clock, `NEWID()`, a variable the procedure sets from the clock,
+  a parameter) and in the defaults on the server. It also names tables whose loads filter on the clock. In the
+  lab it writes the same key, table for table, as the mock estate's own runner.
 - `ssisbliss migrate-dbt`: writes a dbt project for dbt-fabric from an estate. Bronze and the archives become
   sources. Each silver and gold table gets a model or snapshot, with its load translated to T-SQL:
   - `INSERT ... SELECT`, with temp tables as CTEs

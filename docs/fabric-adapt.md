@@ -145,9 +145,11 @@ then the `review` ones. Keep the project in its own repository, not in this one.
 
 To check translated loads without Fabric, see [fabricsim/README.md](../fabricsim/README.md). It runs Fabric's
 items as databases in a local SQL Server, runs the dbt project there, and uses `ssisbliss migrate-verify` to
-compare every table with an answer key of what the old loads wrote. For your own estate, the answer key is a
-copy of what the old packages wrote in a test run, in the format of `lab/mock-answer.json` (`contents()` in
-`lab/tools/mock_run.py` shows how to read it from a server). Use synthetic or masked data only.
+compare every table with an answer key of what the old loads wrote. For your own estate, run the packages on a
+test server with synthetic or masked data, then write the key with `ssisbliss migrate-answer --server SERVER
+--folder FOLDER --sql ... --out answer.json`. Review its `volatile` columns with the people who know the estate.
+These are timestamps and run ids, which a migration cannot reproduce. Add any that are missing with
+`--volatile`. Never write a key from production data: the rows land in a file.
 
 ## 7. When the evidence is wrong for a pattern, not just for one database
 

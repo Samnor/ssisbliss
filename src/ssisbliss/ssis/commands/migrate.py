@@ -277,3 +277,158 @@ def cmd_migrate_verify(a) -> Reply:
                   "answer": {"file": str(key_file), "run_at": answer.get("run_at"), "server": answer.get("server")},
                   "target": a.target, "surrogates": result["surrogates"], "tables": result["tables"],
                   "findings": findings, **({"next": nxt} if nxt else {})})
+
+
+def _volatile_option(values: list[str]) -> dict[str, dict[str, str]]:
+    out: dict[str, dict[str, str]] = {}
+    for v in values:
+        table, sep, cols = v.partition("=")
+        names = [c.strip() for c in cols.split(",") if c.strip()]
+        if not sep or table.count(".") != 2 or not names:
+            raise ValueError(f"--volatile takes DATABASE.SCHEMA.TABLE=COLUMN[,COLUMN], not {v!r}")
+        for c in names:
+            out.setdefault(table.strip().lower(), {})[c] = "--volatile"
+    return out
+
+
+def _latest_executions(cur, projects: set[str]) -> list[dict]:
+    """The latest execution of each of the estate's packages in SSISDB, as lab/mock-answer.json has them."""
+    if cur.execute("SELECT DB_ID(N'SSISDB')").fetchone()[0] is None:
+        return []
+    rows = cur.execute(
+        "SELECT e.execution_id, e.folder_name, e.project_name, e.package_name, e.status, "
+        "DATEDIFF(millisecond, e.start_time, e.end_time) FROM SSISDB.catalog.executions e "
+        "WHERE e.execution_id IN (SELECT MAX(execution_id) FROM SSISDB.catalog.executions "
+        "GROUP BY folder_name, project_name, package_name) ORDER BY e.execution_id").fetchall()
+    out = []
+    for eid, _folder, project, package, status, ms in rows:
+        if project.lower() not in projects:
+            continue
+        errors = [r[0][:400] for r in cur.execute(
+            "SELECT TOP 5 message FROM SSISDB.catalog.event_messages WHERE operation_id = ? AND message_type = 120 "
+            "ORDER BY event_message_id", eid).fetchall()]
+        out.append({"project": project, "package": package.removesuffix(".dtsx"), "execution_id": eid,
+                    "status": {7: "succeeded", 4: "failed", 6: "ended unexpectedly", 3: "canceled",
+                               2: "running"}.get(status, str(status)),
+                    "errors": errors, "seconds": round(ms / 1000, 1) if ms is not None else None})
+    return out
+
+
+def cmd_migrate_answer(a) -> Reply:
+    """An answer key from a test run of the old estate: every table the packages write, read back, with the columns
+    that change from run to run named and left out."""
+    import shlex
+    from datetime import datetime
+
+    from ...sql import connection_string
+    from .. import answer, dbtgen, layers
+    out = Path(a.out)
+    if out.exists() and not a.force:
+        raise ValueError(f"--out {a.out} exists: give a new file, or --force to write over it")
+    if out.exists() and out.is_dir():
+        raise ValueError(f"--out {a.out}: a folder, not a file")
+    extra = _volatile_option(a.volatile)
+    settings = settings_from(a)
+    packages, source = read_estate(a)
+    dirs = [Path(d) for d in a.sql]
+    for d in dirs:
+        if not d.is_dir():
+            raise ValueError(f"--sql {d}: not a folder (give the database project's folder)")
+    procedures = {k: v for d in dirs for k, v in layers.read_procedures(d).items()}
+    doc = layers.layer_map(packages, settings, with_tables=True, procedures=procedures or None)
+    loads = dbtgen.collect_loads(packages, procedures)
+    volatile, dated = answer.volatile_columns(loads)
+    if a.data_server:
+        server, user, trust = a.data_server, a.data_user, a.trust_server_certificate
+    elif a.env or a.server:
+        env = _env(a)
+        if env.server.startswith("fake://"):
+            raise ValueError("--server fake://...: give --data-server with the SQL Server the packages wrote to")
+        server, user, trust = env.server, a.sql_user or env.sql_user, a.trust_server_certificate or \
+            env.trust_server_certificate
+    else:
+        raise ValueError("give --data-server: the SQL Server the packages ran against (or --env/--server, when the "
+                         "packages are read from its catalog)")
+
+    import pyodbc
+    try:
+        conn = pyodbc.connect(connection_string(server, user, trust, database="master", app="ssisbliss-answer"),
+                              autocommit=True)
+    except pyodbc.Error as e:
+        raise ValueError(f"--data-server {server}: cannot connect ({e.args[-1] if e.args else e})") from e
+    cur = conn.cursor()
+    present = {r[0].lower(): r[0] for r in cur.execute("SELECT name FROM sys.databases").fetchall()}
+    roles = {d["database"]: d["role"] for d in doc["databases"]}
+    mapped = {t["source"] for t in doc["tables"]}
+    tables: dict[str, dict] = {}
+    on_server: dict[str, tuple[str, str, str]] = {}
+    for db in sorted(roles):
+        real = present.get(db)
+        if real is None:
+            continue
+        for schema, name in cur.execute(f"SELECT s.name, t.name FROM [{real}].sys.tables t JOIN [{real}].sys.schemas s "
+                                        f"ON s.schema_id = t.schema_id WHERE t.is_ms_shipped = 0 "
+                                        f"ORDER BY s.name, t.name").fetchall():
+            on_server[f"{db}.{schema}.{name}".lower()] = (real, schema, name)
+        for schema, name, col, definition in cur.execute(
+                f"SELECT s.name, o.name, c.name, d.definition FROM [{real}].sys.default_constraints d "
+                f"JOIN [{real}].sys.columns c ON c.object_id = d.parent_object_id AND c.column_id = d.parent_column_id "
+                f"JOIN [{real}].sys.objects o ON o.object_id = d.parent_object_id "
+                f"JOIN [{real}].sys.schemas s ON s.schema_id = o.schema_id").fetchall():
+            for t, cols in answer.volatile_defaults({f"{db}.{schema}.{name}": f"{col} x DEFAULT {definition}"}).items():
+                for c, why in cols.items():
+                    volatile.setdefault(t, {}).setdefault(c, why)
+    for t, cols in extra.items():
+        for c, why in cols.items():
+            volatile.setdefault(t, {})[c] = why
+    for key, (real, schema, name) in on_server.items():
+        label = f"{real}.{schema}.{name}"
+        if roles[key.split(".")[0]] in ("source", "archive"):
+            tables[label] = {"count": cur.execute(f"SELECT COUNT_BIG(*) FROM [{real}].[{schema}].[{name}]").fetchone()[0]}
+        else:
+            tables[label] = answer.contents(cur, real, schema, name, list(volatile.get(key, {})))
+    executions = _latest_executions(cur, {p.split("/")[0].lower() for p in packages}) if a.env or a.server else []
+    version, collation = cur.execute("SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(50)), "
+                                     "CAST(SERVERPROPERTY('Collation') AS nvarchar(100))").fetchone()
+    key = {"server": {"version": version, "collation": collation},
+           "run_at": datetime.now().isoformat(timespec="seconds"), "executions": executions, "tables": tables}
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(answer.dump(key), encoding="utf-8")
+
+    missing = sorted(t for t in mapped if t not in on_server)
+    unmapped = sorted(t for t in on_server if t not in mapped and roles[t.split(".")[0]] not in ("source", "archive"))
+    unknown = sorted(t for t in extra if t not in on_server)
+    hashed = sorted(t for t, v in tables.items() if "sha256" in v)
+    failed = [f"{e['project']}/{e['package']}" for e in executions if e["status"] != "succeeded"]
+    kept = sum(1 for v in tables.values() if "columns" in v)
+    notes = []
+    if failed:
+        notes.append(f"the latest run of {', '.join(failed)} did not succeed: the key holds what a failed run left")
+    if dated:
+        notes.append("some tables' rows depend on the day the packages ran (see dated): compare a migration run on "
+                     "the same day, or with the clock pinned")
+    if not dirs:
+        notes.append("no --sql: procedures are not followed, so columns they set from the clock are not found")
+    if unknown:
+        notes.append(f"--volatile names tables not on the server: {', '.join(unknown)}")
+    if not executions and not (a.env or a.server):
+        notes.append("packages read from files: the key has no executions (read them from the catalog with --server "
+                     "and --folder to keep each package's latest run)")
+    nxt = ["ssisbliss migrate-verify --answer " + shlex.quote(str(out)) + (" --dir DIR" if not a.dir else "") + " "
+           + " ".join(f"{flag} {shlex.quote(v)}" for flag, vs in (("--dir", a.dir), ("--sql", a.sql), ("--map", a.map))
+                      for v in vs) + " --target SERVER"]
+    if volatile:
+        nxt.insert(0, "check the volatile columns; add any the estate sets another way with --volatile "
+                      "DATABASE.SCHEMA.TABLE=COLUMN and run again with --force")
+    return reply({
+        "summary": f"answer key written to {out}: {kept} tables with their rows ({len(hashed)} as a hash), "
+                   f"{len(tables) - kept} source and archive tables counted; "
+                   f"{sum(len(v) for t, v in volatile.items() if t in on_server)} volatile columns left out"
+                   + (f"; {len(missing)} tables the packages write are not on the server" if missing else ""),
+        "source": source, "server": server, "out": str(out),
+        "volatile": [{"table": on_server[t][0] + "." + on_server[t][1] + "." + on_server[t][2], "column": c, "why": w}
+                     for t, cols in sorted(volatile.items()) if t in on_server for c, w in cols.items()],
+        **({"dated": [{"table": ".".join(on_server.get(t, (t,))), "why": w} for t, w in sorted(dated.items())]}
+           if dated else {}),
+        "hashed": hashed, "missing": missing, "not_mapped": unmapped,
+        "executions": len(executions), **({"note": "; ".join(notes)} if notes else {}), "next": nxt})

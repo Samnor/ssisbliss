@@ -427,7 +427,7 @@ def cmd_mock(a) -> None:
         shutil.copy(TOOLS_DIR / f, base / f)
     archive = shutil.make_archive(str(work / "mock-estate"), "zip", base)
     keys = {"mock_key": "mock/mock-estate.zip", "answer_key": "mock/answer.json", "layers_key": "mock/layers-catalog.json",
-            "ispac_key": "mock/ispac.zip"}
+            "ispac_key": "mock/ispac.zip", "answer2_key": "mock/answer-ssisbliss.json"}
     aws("s3", "cp", archive, f"s3://{ctx['bucket']}/{keys['mock_key']}", parse=False)
     print(run_powershell(iid, (TOOLS_DIR / "mock-estate.ps1").read_text(), {**ctx, **keys}, timeout_s=a.timeout,
                          label="mock-estate"))
@@ -437,6 +437,13 @@ def cmd_mock(a) -> None:
     ok = sum(e["status"] == "succeeded" for e in answer["executions"])
     print(f"answer key: {dest} ({ok} of {len(answer['executions'])} executions succeeded, "
           f"{len(answer['tables'])} tables)")
+    # ssisbliss migrate-answer, from the catalog and the server, must write the same key as mock_run.py
+    mine = work / "answer-ssisbliss.json"
+    aws("s3", "cp", f"s3://{ctx['bucket']}/{keys['answer2_key']}", str(mine), parse=False)
+    theirs = json.loads(mine.read_text(encoding="utf-8-sig"))
+    differ = sorted(t for t in answer["tables"].keys() | theirs["tables"].keys()
+                    if answer["tables"].get(t) != theirs["tables"].get(t))
+    print("migrate-answer: " + ("the same tables, rows and volatile columns" if not differ else f"differs: {differ}"))
     # the packages as SSIS saved them, one folder per project: what migrate-dbt is checked on
     import zipfile
     built = work / "ispac.zip"

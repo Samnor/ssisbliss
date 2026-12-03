@@ -47,4 +47,9 @@ Write-S3Object -BucketName $Lab.bucket -Key $Lab.ispac_key -File "$mock\ispac.zi
 & 'C:\lab\tools\venv\Scripts\ssisbliss.exe' migrate-layers --server localhost,14331 --trust-server-certificate `
     --folder MOCK --sql "$mock\sql" | Set-Content -Encoding utf8 "$mock\layers-catalog.json"
 Write-S3Object -BucketName $Lab.bucket -Key $Lab.layers_key -File "$mock\layers-catalog.json" -Region $Lab.region | Out-Null
+# The answer key again, by ssisbliss migrate-answer from the deployed projects: lab.py mock checks it is the same
+& 'C:\lab\tools\venv\Scripts\ssisbliss.exe' migrate-answer --server localhost,14331 --trust-server-certificate `
+    --folder MOCK --sql "$mock\sql" --out "$mock\answer-ssisbliss.json" --force | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "migrate-answer failed" }
+Write-S3Object -BucketName $Lab.bucket -Key $Lab.answer2_key -File "$mock\answer-ssisbliss.json" -Region $Lab.region | Out-Null
 Write-Output "answer key uploaded"
