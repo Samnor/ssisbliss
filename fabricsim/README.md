@@ -63,3 +63,14 @@ translation will be measured against.
 
 On a Mac whose Homebrew is not at `/opt/homebrew`, the ODBC driver cannot find its libraries. `sim.py env` sets
 `ODBCSYSINI` and `DYLD_LIBRARY_PATH` for that, and `sim.py` sets them for itself.
+
+## A public estate written by someone else
+
+`scripts/fetch-wwi.sh` fetches Microsoft's Wide World Importers sample (MIT) into `estates/wwi/`, which git ignores:
+the daily ETL package, the source and warehouse database projects (one folder per database under `sql/`), and
+both databases as backups. Sources come from a pinned commit, and the backups are checked against their SHA-256.
+
+```bash
+scripts/fetch-wwi.sh
+uv run ssisbliss migrate-layers --dir estates/wwi/wwi-ssis/wwi-ssis --sql estates/wwi/sql --tables
+```

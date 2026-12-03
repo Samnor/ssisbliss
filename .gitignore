@@ -19,3 +19,6 @@ climb/runs/
 /fabricsim/dbt_mock/dbt_packages/
 /fabricsim/dbt_mock/.user.yml
 /fabricsim/.lake/
+
+# Public sample estates fetched by scripts/fetch-*.sh (not ours to commit, and large)
+/estates/
