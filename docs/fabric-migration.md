@@ -109,6 +109,9 @@ python climb/mockestate.py /tmp/estate            # or --renamed
 ssisbliss migrate-layers --dir /tmp/estate/mock/ssis --sql /tmp/estate/mock/sql
 ```
 
+In the AWS lab, `python lab/lab.py mock` builds the same estate on SQL Server 2019 and runs its packages on real SSIS.
+It writes the answer key, `lab/mock-answer.json`, and checks the roles read back from the catalog.
+
 ## What we are learning
 
 The aim is a set of capabilities that make the translation and verification of a future migration faster.
@@ -121,6 +124,7 @@ Each entry records what a step taught us and what it means for the next one.
 | Name collisions in the target | schema decisions are made before tables are created in Fabric | built |
 | Layer skips and backwards reads | the medallion exceptions are known and decided up front, not found in testing | built |
 | Control tables apart from data | the meta store and pipeline parameters are designed from the estate | built |
+| An answer key from real SSIS | a migrated load is checked against what the old one wrote, row by row, without the old server | built: `lab/mock-answer.json` from `lab.py mock` |
 | Loads in stored procedures, event handlers and temp tables | estates that load through procedures are mapped from the code that runs, not only from the package | built: `--sql` follows `EXEC` into the database project |
 | Archive versus source system | a database written by no package looks the same either way in the files | open: needs the server (`is_read_only`) |
 | A dbt plan per table (source, model, snapshot, materialization) | the dbt project's skeleton and its materializations are decided from the loads, not table by table | built: SCD becomes a snapshot, MERGE and watermarks incremental, copies views |
@@ -170,11 +174,26 @@ Learned so far:
   The lesson: write the mock estate the way estates are written, not the way the rules are. Each of these is a
   case in `tests/test_mockestate.py`.
 
-Next, and still without Fabric:
+- **2026-12-03.** The mock estate runs on real SSIS in the AWS lab (`lab/lab.py mock`). The SSIS object model
+  builds every package from `spec.json`, and all 21 executions in load order succeed (SQL Server 2019, about 90 s).
+  The result is the answer key: `lab/mock-answer.json`, with every table the packages write, row by row. Read back
+  from the catalog, which holds the XML that SSIS itself saved and not the files `climb/` renders,
+  `migrate-layers` gives every database the role it was designed with. What the run taught:
+  - **A real server is the cheapest test of the mock itself.** It found two mistakes that parsing did not:
+    `LineNo` is a reserved word, and `IF ... WITH cte AS` is not valid T-SQL.
+  - **The answer key must not round.** A driver reads `datetime2(7)` with six fractional digits, so the key
+    stores date and time values as SQL Server writes them (style 121). Columns that are set from the clock are
+    listed per table and left out. A rule by column name was too broad: it also dropped a real `ValidFrom` date.
+  - **The key already holds what a migration must reproduce:**
+    - Derived Column's `TRIM` removes leading spaces as well as trailing ones.
+    - A full-cache Lookup matches `SMB` and `smb` as different values.
+    - Unknown members become `-1`.
+    - Rows with a quantity of 0 or less, or status `X`, go to a reject table.
+  - **The object model has its own rules.** Lookup and Aggregate set the types of their output columns
+    themselves. Derived Column expressions refer to columns by lineage ID. A Script task cannot be built without
+    VSTA, so in the lab it is kept but disabled.
 
-- Build the mock estate in the lab and run its packages as the answer key: `lab/tools/build-mock.ps1` reads
-  `spec.json`, creates the databases, procedures and seed data, and builds and runs the packages with the SSIS
-  object model.
+Next, and still without Fabric:
 - Simulate the Fabric targets without Fabric: a Warehouse as SQL Server with a `Latin1_General_100_BIN2_UTF8`
   collation and dbt-sqlserver, a Lakehouse as Spark with Delta (or DuckDB). The seed data's edge cases show where
   results differ (case, trailing spaces, precision).

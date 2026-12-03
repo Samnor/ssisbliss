@@ -102,3 +102,18 @@ def test_statement_patterns(sql, expected):
     assert got[-len(expected):] == expected
     if "#p" in sql:
         assert "landing.dbo.product" in {r.lower() for r in _sql_statements(sql)[-1][0]}
+
+
+def test_the_answer_key_is_for_this_estate():
+    """lab/mock-answer.json comes from running this estate on real SSIS (lab/lab.py mock). When the estate
+    changes, run that again: a stale key would check a migration against loads that no longer exist."""
+    key = Path(__file__).resolve().parents[1] / "lab" / "mock-answer.json"
+    answer = json.loads(key.read_text(encoding="utf-8"))
+    spec = M.spec_json(M.LAB)
+    assert all(e["status"] == "succeeded" for e in answer["executions"])
+    assert set(answer["tables"]) == {f"{db}.{t}" for db, d in spec["databases"].items() for t in d["tables"]}
+    for name, table in answer["tables"].items():
+        if "columns" in table:
+            db, t = name.split(".", 1)
+            defs = spec["databases"][db]["tables"][t]
+            assert table["columns"] == [c.split()[0] for c in defs if c.split()[0] not in table["volatile"]], name

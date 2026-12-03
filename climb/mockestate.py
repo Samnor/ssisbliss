@@ -4,7 +4,7 @@ One specification is rendered three ways:
   - files an estate would have: SSIS project folders (.dtsx, .dtproj) and a database project (sql/<DB>/Tables,
     sql/<DB>/Procedures), so `migrate-layers --dir ssis --sql sql` reads it as it would an estate's own repository;
   - runnable T-SQL: DDL, stored procedures and seed data with the edge cases migrations break on, so the lab can
-    load it and run the packages as the answer key (lab/tools/build-mock.ps1 reads spec.json);
+    load it and run the packages as the answer key (`lab/lab.py mock`: lab/tools/mock_build.cs reads spec.json);
   - spec.json: the same, as data, for builders on other platforms.
 
 Twelve databases, more layers than a medallion:
@@ -45,6 +45,10 @@ RENAMED = {"ERP": "AFFAR", "CRM": "KUNDREG", "LND": "INLAS", "STG": "MELLAN", "O
            "FactSales": "Forsaljning", "FactGL": "Huvudbok"}
 
 # role and Fabric layer per database (by the DEFAULT keys), once the procedures are read (--sql)
+DATABASES = ("ERP", "CRM", "LND", "STG", "ODS", "DW", "MS", "MF", "ARC", "OUT", "ETL", "AUD")
+# In the AWS lab, next to the lab's own estate (which has an AUDIT and an OUTBOUND of its own).
+LAB = {k: f"MOCK_{v}" if k in DATABASES else v for k, v in DEFAULT.items()}
+
 EXPECTED = {"ERP": ("source", "source"), "CRM": ("source", "source"), "LND": ("landing", "bronze"),
             "STG": ("copy", "bronze"), "ODS": ("cleansing", "silver"), "DW": ("dimensional", "gold"),
             "MS": ("mart", "gold"), "MF": ("mart", "gold"), "ARC": ("archive", "archive"),
@@ -62,7 +66,7 @@ def tables(n: dict[str, str]) -> dict[str, dict[str, list[str]]]:
                    "Category nvarchar(50) NULL", "ListPrice money NOT NULL", "Discontinued bit NOT NULL"]
     order_src = ["OrderId int NOT NULL PRIMARY KEY", "CustomerId int NOT NULL", "OrderDate datetime2(7) NOT NULL",
                  "Status char(1) NOT NULL", "Currency char(3) NOT NULL", "ModifiedAt datetime NOT NULL"]
-    line_src = ["OrderId int NOT NULL", "LineNo smallint NOT NULL", "ProductId int NOT NULL",
+    line_src = ["OrderId int NOT NULL", "LineNumber smallint NOT NULL", "ProductId int NOT NULL",
                 "Quantity decimal(18,3) NOT NULL", "UnitPrice decimal(19,4) NOT NULL"]
     gl_src = ["EntryId bigint NOT NULL", "Account varchar(10) NOT NULL", "CostCenter varchar(10) NULL",
               "PostingDate date NOT NULL", "Amount decimal(38,10) NOT NULL", "Text nvarchar(200) NULL",
@@ -95,10 +99,10 @@ def tables(n: dict[str, str]) -> dict[str, dict[str, list[str]]]:
                    "dbo.Product": ["Sku varchar(30) NOT NULL", "Name nvarchar(100) NOT NULL",
                                    "Category nvarchar(50) NOT NULL", "ListPrice money NOT NULL",
                                    "CurrentPrice decimal(19,4) NULL", "Discontinued bit NOT NULL"],
-                   "dbo.SalesLine": ["OrderId int NOT NULL", "LineNo smallint NOT NULL", "CustomerNo varchar(20) NULL",
+                   "dbo.SalesLine": ["OrderId int NOT NULL", "LineNumber smallint NOT NULL", "CustomerNo varchar(20) NULL",
                                      "Sku varchar(30) NULL", "OrderDate date NOT NULL", "Quantity decimal(18,3) NOT NULL",
                                      "Amount decimal(19,4) NOT NULL", "Currency char(3) NOT NULL"],
-                   "dbo.SalesLineReject": ["OrderId int NOT NULL", "LineNo smallint NOT NULL", "Status char(1) NOT NULL",
+                   "dbo.SalesLineReject": ["OrderId int NOT NULL", "LineNumber smallint NOT NULL", "Status char(1) NOT NULL",
                                            "Quantity decimal(18,3) NOT NULL"],
                    "dbo.GLEntry": ["EntryId bigint NOT NULL", "Account varchar(10) NOT NULL", "CostCenter varchar(10) NOT NULL",
                                    "PostingDate date NOT NULL", "Amount decimal(38,10) NOT NULL", "Text nvarchar(200) NULL"]},
@@ -109,7 +113,7 @@ def tables(n: dict[str, str]) -> dict[str, dict[str, list[str]]]:
                   f"dbo.{n['DimDate']}": ["DateKey int NOT NULL PRIMARY KEY", "Date date NOT NULL", "Year smallint NOT NULL",
                                           "Month tinyint NOT NULL", "YearMonth char(7) NOT NULL"],
                   f"dbo.{n['FactSales']}": ["DateKey int NOT NULL", "CustomerKey int NOT NULL", "ProductKey int NOT NULL",
-                                            "OrderId int NOT NULL", "LineNo smallint NOT NULL",
+                                            "OrderId int NOT NULL", "LineNumber smallint NOT NULL",
                                             "Quantity decimal(18,3) NOT NULL", "Amount decimal(19,4) NOT NULL"],
                   f"dbo.{n['FactGL']}": ["DateKey int NOT NULL", "Account varchar(10) NOT NULL",
                                          "CostCenter varchar(10) NOT NULL", "Amount decimal(38,10) NOT NULL"]},
@@ -283,7 +287,7 @@ def packages(n: dict[str, str]) -> dict[str, dict[str, dict]]:
                          f"AND pr.ValidFrom = (SELECT MAX(x.ValidFrom) FROM {STG}.dbo.Price x WHERE x.Sku = p.Sku)")]},
         "Clean_SalesOrder": {"tasks": [
             ("sql", ODS, "TRUNCATE TABLE dbo.SalesLine; TRUNCATE TABLE dbo.SalesLineReject"),
-            ("flow", [("src", STG, "SELECT l.OrderId, l.LineNo, c.CustomerNo, p.Sku, CAST(o.OrderDate AS date) AS OrderDate, "
+            ("flow", [("src", STG, "SELECT l.OrderId, l.LineNumber, c.CustomerNo, p.Sku, CAST(o.OrderDate AS date) AS OrderDate, "
                                    "l.Quantity, l.Quantity * l.UnitPrice AS Amount, o.Currency, o.Status "
                                    "FROM dbo.SalesOrderLine l JOIN dbo.SalesOrder o ON o.OrderId = l.OrderId "
                                    "LEFT JOIN dbo.Customer c ON c.CustomerId = o.CustomerId "
@@ -302,17 +306,17 @@ def packages(n: dict[str, str]) -> dict[str, dict[str, dict]]:
                                              f"UPDATE SET Name = s.Name, Category = s.Category, CurrentPrice = s.CurrentPrice "
                                              f"WHEN NOT MATCHED BY TARGET THEN INSERT (Sku, Name, Category, CurrentPrice) "
                                              f"VALUES (s.Sku, s.Name, s.Category, s.CurrentPrice);")]},
-        f"Load_{DD}": {"tasks": [("sql", DW, f"IF NOT EXISTS (SELECT 1 FROM dbo.{DD}) "
+        f"Load_{DD}": {"tasks": [("sql", DW, f"IF NOT EXISTS (SELECT 1 FROM dbo.{DD}) BEGIN; "
                                              f"WITH n AS (SELECT TOP (4018) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) - 1 AS i "
                                              f"FROM sys.all_objects a CROSS JOIN sys.all_objects b) "
                                              f"INSERT INTO dbo.{DD} (DateKey, Date, Year, Month, YearMonth) "
                                              f"SELECT CONVERT(int, FORMAT(DATEADD(day, i, '2020-01-01'), 'yyyyMMdd')), "
                                              f"DATEADD(day, i, '2020-01-01'), YEAR(DATEADD(day, i, '2020-01-01')), "
                                              f"MONTH(DATEADD(day, i, '2020-01-01')), FORMAT(DATEADD(day, i, '2020-01-01'), 'yyyy-MM') "
-                                             f"FROM n")]},
+                                             f"FROM n; END")]},
         f"Load_{FS}": {"tasks": [
             ("sql", DW, f"TRUNCATE TABLE dbo.{FS}"),
-            ("flow", [("src", ODS, "SELECT OrderId, LineNo, CustomerNo, Sku, OrderDate, Quantity, Amount FROM dbo.SalesLine"),
+            ("flow", [("src", ODS, "SELECT OrderId, LineNumber, CustomerNo, Sku, OrderDate, Quantity, Amount FROM dbo.SalesLine"),
                       ("lookup", DW, f"SELECT CustomerKey, CustomerNo FROM dbo.{DC} WHERE IsCurrent = 1",
                        [("CustomerNo", "CustomerNo")], ["CustomerKey"], "ignore"),
                       ("lookup", DW, f"SELECT ProductKey, Sku FROM dbo.{DP}", [("Sku", "Sku")], ["ProductKey"], "ignore"),
@@ -640,13 +644,17 @@ def build(root: Path, names: dict[str, str] = DEFAULT) -> Path:
 
 
 def spec_json(names: dict[str, str] = DEFAULT) -> dict:
-    """Everything as data, for builders on other platforms (lab/tools/build-mock.ps1)."""
+    """Everything as data, for builders on other platforms (lab/tools/mock_build.cs, run by `lab/lab.py mock`)."""
     return {"databases": {db: {"tables": tbls} for db, tbls in tables(names).items()},
             "procedures": procedures(names),
-            "projects": {p: {k: {"tasks": [list(map(lambda x: list(x) if isinstance(x, tuple) else x, t)) for t in v["tasks"]],
-                                 "on_error": v.get("on_error", False)} for k, v in pkgs.items()}
+            "projects": {p: {k: {"tasks": json.loads(json.dumps(v["tasks"])), "on_error": v.get("on_error", False)}
+                             for k, v in pkgs.items()}
                          for p, pkgs in packages(names).items()},
-            "audit": names["AUD"]}
+            "audit": names["AUD"], "read_only": [names["ARC"]], "sources": [names["ERP"], names["CRM"], names["ARC"]],
+            # columns set from the clock when a load runs: left out of an answer key
+            "volatile": {f"{names['ETL']}.dbo.LoadLog": ["LoggedAt"], f"{names['AUD']}.dbo.ErrorLog": ["LoggedAt"],
+                         f"{names['AUD']}.dbo.RowCounts": ["CountedAt"],
+                         f"{names['DW']}.dbo.{names['DimCustomer']}": ["ValidFrom", "ValidTo"]}}
 
 
 if __name__ == "__main__":

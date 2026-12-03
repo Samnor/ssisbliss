@@ -21,6 +21,8 @@ Commands:
     verify                      every real-server check (deploys, builds, Agent, the Visual Studio UI), PASS/FAIL
     install-tools               build this repo's wheel and install ssisbliss on the host
                                 (then: run tools/smoke-ssis.ps1 for an end-to-end SSISDB test)
+    mock                        build climb/mockestate.py's estate on the host, run its packages and download
+                                the answer key to lab/mock-answer.json (needs install-tools first)
     run SCRIPT.ps1|.py [...]    run PowerShell (or Python, with the install-tools venv) on the host via SSM
     ps "COMMAND"                run an inline PowerShell command on the host
     sql "QUERY" [--instance N]  run T-SQL on the host (Windows auth as SYSTEM)
@@ -405,6 +407,39 @@ def cmd_verify(a) -> None:
     sys.exit(0 if ok else 1)
 
 
+def cmd_mock(a) -> None:
+    """The mock estate as the answer key: built here with the lab's names, run on the host, the result downloaded."""
+    import shutil
+    sys.path.insert(0, str(LAB_DIR.parent / "climb"))
+    import mockestate as m
+    iid = instance_id()
+    ctx = lab_context(None)
+    work = Path(tempfile.mkdtemp())
+    base = m.build(work, m.LAB)
+    for f in ("mock_run.py", "mock_build.cs"):
+        shutil.copy(TOOLS_DIR / f, base / f)
+    archive = shutil.make_archive(str(work / "mock-estate"), "zip", base)
+    keys = {"mock_key": "mock/mock-estate.zip", "answer_key": "mock/answer.json", "layers_key": "mock/layers-catalog.json"}
+    aws("s3", "cp", archive, f"s3://{ctx['bucket']}/{keys['mock_key']}", parse=False)
+    print(run_powershell(iid, (TOOLS_DIR / "mock-estate.ps1").read_text(), {**ctx, **keys}, timeout_s=a.timeout,
+                         label="mock-estate"))
+    dest = LAB_DIR / "mock-answer.json"
+    aws("s3", "cp", f"s3://{ctx['bucket']}/{keys['answer_key']}", str(dest), parse=False)
+    answer = json.loads(dest.read_text(encoding="utf-8"))
+    ok = sum(e["status"] == "succeeded" for e in answer["executions"])
+    print(f"answer key: {dest} ({ok} of {len(answer['executions'])} executions succeeded, "
+          f"{len(answer['tables'])} tables)")
+    # migrate-layers on the deployed projects must give the roles the estate was designed with
+    layers_file = work / "layers-catalog.json"
+    aws("s3", "cp", f"s3://{ctx['bucket']}/{keys['layers_key']}", str(layers_file), parse=False)
+    doc = json.loads(layers_file.read_text(encoding="utf-8-sig"))
+    got = {d["database"]: (d["role"], d["layer"]) for d in doc.get("databases", [])}
+    want = {m.LAB[k].lower(): v for k, v in m.EXPECTED.items()}
+    wrong = {db: (got.get(db), v) for db, v in want.items() if got.get(db) != v}
+    print("migrate-layers on the catalog: " + ("every role as designed" if not wrong else f"differs: {wrong}")
+          + f"; {doc.get('summary', doc.get('error'))}")
+
+
 def cmd_run(a) -> None:
     iid = instance_id()
     for path in a.scripts:
@@ -501,6 +536,7 @@ def main() -> None:
     sub.add_parser("install-ide").set_defaults(fn=cmd_install_ide)
     s = sub.add_parser("verify"); s.add_argument("--only", nargs="*", help="run only these checks")
     s.set_defaults(fn=cmd_verify)
+    s = sub.add_parser("mock"); s.add_argument("--timeout", type=int, default=3600); s.set_defaults(fn=cmd_mock)
     s = sub.add_parser("run"); s.add_argument("scripts", nargs="+")
     s.add_argument("--args", default="", help='arguments for .py scripts, e.g. --args="--observe 10"')
     s.add_argument("--timeout", type=int, default=7200); s.set_defaults(fn=cmd_run)

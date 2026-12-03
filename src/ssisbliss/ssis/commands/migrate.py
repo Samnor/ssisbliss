@@ -35,7 +35,7 @@ def read_estate(a) -> tuple[dict[str, Package], str]:
     if a.env or a.server:
         env = _env(a)
         cat = _catalog(env, a)
-        rows = [(r["folder"], r["project"]) for r in cat.list_projects(None) if r.get("project")]
+        rows = [(r["folder"], r["project"]) for r in cat.list_projects(getattr(a, "folder", None)) if r.get("project")]
         names = [p for _, p in rows]
         for folder, project in rows:
             p = cat.project(folder, project)

@@ -31,6 +31,8 @@
   is recognized, and a watermark moved forward with `SELECT MAX(..)` is a log write. Copy collisions between two
   databases are one finding, not one per table, and copies that are dropped need no dbt model. A mock estate
   (`climb/mockestate.py`: 12 databases, 34 packages, a database project and seed data) checks all of it.
+- `migrate-layers --env/--server --folder F` reads only the projects in that catalog folder. Before this, `--folder`
+  was accepted and ignored.
 - `ssisbliss deps PACKAGE`: how packages connect, from one. The packages it depends on and that depend on
   it (Execute Package calls, tables one writes and another reads in Execute SQL tasks and data flows),
   followed link by link through the project, from your files or the deployed project (`--env`). JSON with
