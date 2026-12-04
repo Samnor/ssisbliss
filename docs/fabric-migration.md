@@ -139,7 +139,8 @@ T-SQL. It writes files below `--out` and changes no server.
 |---|---|
 | `INSERT ... SELECT` | its SELECT. CTEs are kept and temp tables (`#x`) become CTEs. Several loads into one table are joined with `UNION ALL` |
 | `MERGE` | an `incremental` model on the MERGE's key. An IDENTITY key keeps its numbers, and new rows get the next ones |
-| a hand-written SCD type 2: an `UPDATE` that closes current rows, then an `INSERT` of new ones | a `check` snapshot on the compared columns, and a model over it with the old key and validity columns |
+| a hand-written SCD type 2: an `UPDATE` that closes current rows with the load's time (`SET ValidTo = @now`), then an `INSERT` of new ones | a `check` snapshot on the compared columns, and a model over it with the old key and validity columns |
+| a hand-written SCD type 2 whose new rows bring their own validity: the `UPDATE` closes with a value from them (`SET [Valid To] = s.[Valid From]`) | an `incremental` model on the table's key. Its later runs read the rows the `UPDATE` changes from `{{ this }}`, and the new rows, numbered after the last key. dbt merges both. A snapshot would date each version by the run, and takes one row per key a run |
 | a data flow | CTEs, one per component. Supported: OLE DB source, Derived Column, Data Conversion, Lookup, Conditional Split, Aggregate, Multicast, Row Count and Sort. SSIS expressions become T-SQL |
 
 Each model gives its columns the old table's types, as a Fabric Warehouse has them. A data flow's decimals are
@@ -160,7 +161,11 @@ rewrite has a condition, and when the condition does not hold, the model is a dr
 | `STUFF((SELECT ', ' + x ... FOR XML PATH('')), 1, 2, '')` | `STRING_AGG(x, ', ') WITHIN GROUP (ORDER BY ...)` | the same text unless a value holds `&`, `<` or `>` |
 | `PIVOT` | a `CASE` per value with `GROUP BY` | always |
 | `sp_executesql` with SQL the procedure sets as a constant | that SQL, with the call's literal parameters put in | SQL built from pieces at run time is not read |
-| a variable | its value: a constant, or `{{ var('batch_id', 0) }}` for a batch id set from `SCOPE_IDENTITY()` | the procedure sets it |
+| a variable | its value: a constant, or `{{ var('batch_id', 0) }}` for a batch id set from `SCOPE_IDENTITY()`. A string keeps the variable's type, as the Warehouse has it | the procedure sets it |
+| a variable read from a control table (`@LineageKey` from `Lineage`) | `{{ var('lineage_key', 0) }}`: the dbt run takes the place of that row | every table it reads is in `meta` |
+| a parameter of a procedure an `EXEC` runs | what the `EXEC` passes | a literal, or a variable the caller sets once |
+| a call of an inline table-valued function (`RETURNS TABLE AS RETURN SELECT`) | its SELECT, with the parameters put in | the function is in `--sql` |
+| a `WHILE` loop that steps a counter and inserts once a value | the counter's values as rows (`ssisbliss_rows()`), read once by the INSERT. With `IF NOT EXISTS` around the INSERT, an `incremental` model that adds only the values not there yet | the step is a constant (`DATEADD(day, 1, @d)`, `@i + 1`), and the condition stops holding once and for all, as a bound does |
 
 Rows counted from system views come from `ssisbliss_rows()`, a macro of generated rows. Every model is then checked as `migrate-check` checks it. If a
 Warehouse does not run something in a model, that model is a draft with a TODO. Anything the pages leave open
@@ -479,16 +484,38 @@ with `Lineage` and `ETL Cutoff` in `meta`. Learned:
     own FROM.
   - **SCD type 2 has more than one form.** The mock closed rows with `SET ValidTo = @now`. Wide World Importers
     closes them with the next version's start, `SET [Valid To] = s.[Valid From] WHERE [Valid To] = @EndOfTime`.
-    Both close the current row, and all eight dimensions are now dbt snapshots.
+    Both close the current row. (The day after, the second form became an incremental model instead.)
   - **A rule had to bend for a habit.** Staging is given its dimension keys in place before the facts load, so
     bronze reads gold. Lifting staging to gold would hide the lineage. It stays in bronze, and
     `updated_in_place` says that the lookups belong in the fact models.
-  - **What is left is translation.** 20 of 21 models are still drafts. The reasons are now about translating:
+  - **What was left was translation.** 20 of 21 models were still drafts. The reasons are now about translating:
     the dimension close via a CTE in a snapshot, the lineage key the facts read from a control table, and a date
     dimension filled in a loop. None of them is about the mapping anymore.
 
+**2026-12-04, the dimensions translated.** All eight Wide World Importers dimensions are now models to review,
+not drafts. Two runs on fabricsim, with rows of our own in bronze, did what the procedures do. The second run
+closed the first version of a city on the next one's `Valid From`, and numbered the new rows after the last key.
+The date dimension got 365 days and no duplicates. Learned:
+  - **A snapshot was the wrong form.** WWI's staging holds every version since the last cutoff, each with its own
+    `Valid From` and `Valid To` from the source's temporal history. A dbt snapshot dates a version by its run and
+    takes one row per key. The faithful form is what the procedure does: an incremental model that merges the
+    closed rows, read from `{{ this }}`, with the new ones. `migrate-layers` now tells this form apart.
+  - **Seven digits do not compare.** `@EndOfTime` is `'99991231 23:59:59.9999999'`. A Warehouse keeps six digits,
+    and the string, compared as it is, becomes a `datetime2(7)` that no stored value equals. Every current row
+    would have stayed open, without an error. A string now keeps its variable's type, as the Warehouse has it.
+  - **sqlglot changed what DATENAME means.** It writes `DATENAME(day, d)` back as `FORMAT(d, 'dd')`, which gives
+    `01` for `1`, and `DATENAME(week, d)` as `FORMAT(d, 'wk')`, which gives the text `wk`. ssisbliss now keeps
+    `DATENAME` as written. Check what a parser writes back, not only what it reads.
+  - **Names have spaces.** `[City Key]` was read as `City`, `[Payment Method]` was no table, and a model file was
+    called `payment method.sql`. The keys come from sequences, which a Warehouse does not have, not from IDENTITY.
+  - **A loop is a set.** The date dimension is a `WHILE` loop over a day counter that calls an inline function.
+    It is now the counter's days as rows and the function's SELECT. The `EXEC`'s year is bound to the parameter.
+  - **The facts had looked finished.** The fact models read staging, which the package gives its dimension keys
+    in place first. The source has no keys, so the models would have loaded empty keys and been marked "review". A
+    model that reads a table updated in place is now a draft, until those lookups are folded into it.
+
 Next, and still without Fabric:
-- Translating Wide World Importers: snapshots from a CTE close, a lineage key as a dbt variable, and staging
-  lookups folded into the fact models. Then a run in the lab and on fabricsim.
+- Translating Wide World Importers' facts: the staging lookups folded into the fact models. Then the answer key
+  from a run in the lab, and `migrate-verify` on fabricsim.
 - Spark SQL for dbt-fabricspark, where silver and gold are Lakehouses.
 - `MERGE` with `OUTPUT` into an audit table, and procedures that call other procedures.

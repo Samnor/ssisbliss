@@ -271,3 +271,20 @@ def test_the_packages_ssis_saved_give_the_same_project(capsys, mock, tmp_path):
         assert code == 0, doc
         projects[name] = {p.relative_to(out).as_posix(): p.read_text() for p in out.rglob("*") if p.is_file()}
     assert projects["saved"] == projects["files"]
+
+
+def test_names_with_spaces_and_keys_from_sequences(tmp_path):
+    from ssisbliss.ssis import layers
+    (tmp_path / "DW").mkdir()
+    (tmp_path / "DW" / "t.sql").write_text(
+        "CREATE TABLE [Dimension].[Payment Method] (\n"
+        "  [Payment Method Key] INT DEFAULT (NEXT VALUE FOR [Sequences].[PaymentMethodKey]) NOT NULL -- 1, 2\n"
+        ", [Payment Method] NVARCHAR (50) NOT NULL\n"
+        ", CONSTRAINT [PK] PRIMARY KEY CLUSTERED ([Payment Method Key] ASC));")
+    (t,) = dbtgen.read_tables(tmp_path).values()
+    assert t.name == "Dimension.Payment Method"
+    assert [(c.name, c.type, c.identity, c.key) for c in t.columns] == [
+        ("Payment Method Key", "INT", True, True), ("Payment Method", "NVARCHAR(50)", False, False)]
+    assert t.columns[0].numbered == "numbered by the sequence Sequences.PaymentMethodKey"
+    assert layers.dbt_name("payment method") == "payment_method"
+    assert fabric_type("sys.geography") == fabric_type("geometry") == "varbinary(max)"

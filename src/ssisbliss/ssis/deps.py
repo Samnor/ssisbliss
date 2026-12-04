@@ -20,6 +20,18 @@ from functools import lru_cache
 from .model import Component, Package, ProjectInfo, database_of, evaluate  # noqa: F401 - used through deps
 from .sqlformat import CACHED
 
+
+def _keep_datename() -> None:
+    """sqlglot reads DATENAME(part, d) as FORMAT(d, pattern) and writes back patterns that are wrong for several
+    parts: day gives '01' for '1', dayofyear the day of the month, week and quarter their own names. Every SQL
+    ssisbliss writes back keeps DATENAME as written (a Fabric Warehouse runs it)."""
+    from sqlglot import exp
+    from sqlglot.dialects.tsql import TSQL
+    TSQL.Parser.FUNCTIONS["DATENAME"] = lambda args: exp.Anonymous(this="DATENAME", expressions=args)
+
+
+_keep_datename()
+
 _PACKAGE_NAME = re.compile(r"<PackageName>\s*([^<]+?)\s*</PackageName>", re.I)
 _PROJECT_PARAM = re.compile(r"\$Project::(\w+)")
 _WRITES = ("Insert", "Update", "Delete", "Merge", "Create", "TruncateTable", "Drop")

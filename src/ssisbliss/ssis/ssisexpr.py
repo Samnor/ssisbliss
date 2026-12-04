@@ -75,8 +75,9 @@ def ssis_type(name: str, args: list[str]) -> str:
 def fabric_type(sql_type: str) -> str:
     """A SQL Server column type as a Fabric Warehouse has it. Text is UTF-8 there and varchar(n) counts bytes, so
     nvarchar(n) becomes varchar(4n) (at most 8000): varchar(n) would cut 'Åsa Öberg' to 'Åsa Öbe' without an
-    error. datetime keeps its milliseconds, datetime2 and time keep at most six digits."""
-    t = sql_type.strip().lower()
+    error. datetime keeps its milliseconds, datetime2 and time keep at most six digits. geography and geometry are
+    their well-known binary (WKB), as varbinary."""
+    t = re.sub(r"^sys\s*\.\s*", "", sql_type.strip().lower())
     m = re.fullmatch(r"(\w+)\s*(?:\(\s*([^)]*)\))?", t)
     if not m:
         return t
@@ -87,7 +88,7 @@ def fabric_type(sql_type: str) -> str:
         return f"varchar({int(args[0]) * 4})"
     if base in ("text", "ntext", "xml"):
         return "varchar(max)"
-    if base == "image":
+    if base in ("image", "geography", "geometry"):         # spatial values as their well-known binary
         return "varbinary(max)"
     if base == "datetime":
         return "datetime2(3)"

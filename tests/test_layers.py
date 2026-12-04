@@ -379,7 +379,9 @@ def test_a_database_whose_schemas_do_different_work_is_mapped_by_schema(capsys, 
     assert rows["wwi_dw.integration.etl cutoff"][0] == "meta"
     dbt = {t["source"]: t.get("dbt", {}) for t in doc["tables"]}
     assert dbt["wwi_dw.integration.city_staging"] == {"source": "source('wwi_dw_integration', 'city_staging')"}
-    assert dbt["wwi_dw.dimension.city"]["snapshot"] == "snapshots/gold/wwi_dw_dimension/city.sql"   # SCD type 2
+    # SCD type 2 whose staged rows bring their own validity: an incremental model, not a snapshot dated by the run
+    assert dbt["wwi_dw.dimension.city"]["model"] == "models/gold/wwi_dw_dimension/city.sql"
+    assert dbt["wwi_dw.dimension.city"]["materialized"] == "incremental"
     # staging given its keys from the dimension does not lift staging to gold: it is said instead
     (moved,) = kinds(doc, "updated_in_place")
     assert moved["tables"] == ["wwi_dw.integration.sale_staging"] and "join to the dimensions" in moved["suggestion"]
@@ -408,3 +410,108 @@ def test_aliases_ctes_and_temp_tables_are_not_tables(sql, reads, writes):
     from ssisbliss.ssis.deps import sql_tables
     r, w, ok = sql_tables(sql)
     assert ok and set(r) == reads and set(w) == writes
+
+
+WWI_DDL = {
+    "Dimension/Tables/City.sql": """CREATE TABLE [Dimension].[City] (
+    [City Key]   INT CONSTRAINT [DF_City_Key] DEFAULT (NEXT VALUE FOR [Sequences].[CityKey]) NOT NULL,
+    [WWI City ID] INT NOT NULL,
+    [City]       NVARCHAR (50) NOT NULL,  -- a comment, with a comma
+    [Location]   [sys].[geography] NULL,
+    [Valid From] DATETIME2 (7) NOT NULL,
+    [Valid To]   DATETIME2 (7) NOT NULL,
+    [Lineage Key] INT NOT NULL,
+    CONSTRAINT [PK_Dimension_City] PRIMARY KEY CLUSTERED ([City Key] ASC)
+);""",
+    "Dimension/Tables/Date.sql": "CREATE TABLE [Dimension].[Date] ([Date] DATE NOT NULL, [Day] NVARCHAR (10) NOT NULL,"
+                                 " CONSTRAINT [PK_Dimension_Date] PRIMARY KEY CLUSTERED ([Date] ASC));",
+    "Integration/Tables/City_Staging.sql": "CREATE TABLE [Integration].[City_Staging] ([WWI City ID] INT NOT NULL, "
+                                           "[City] NVARCHAR (50) NOT NULL, [Location] [sys].[geography] NULL, "
+                                           "[Valid From] DATETIME2 (7) NOT NULL, [Valid To] DATETIME2 (7) NOT NULL);",
+    "Integration/Stored Procedures/MigrateStagedCityData.sql": """
+CREATE PROCEDURE Integration.MigrateStagedCityData
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    DECLARE @EndOfTime datetime2(7) =  '99991231 23:59:59.9999999';
+    BEGIN TRAN;
+    DECLARE @LineageKey int = (SELECT TOP(1) LineageKey FROM Integration.Lineage WHERE TableName = N'City');
+    WITH RowsToCloseOff AS
+    (
+        SELECT c.[WWI City ID], MIN(c.[Valid From]) AS [Valid From] FROM Integration.City_Staging AS c
+        GROUP BY c.[WWI City ID]
+    )
+    UPDATE c SET c.[Valid To] = rtco.[Valid From]
+    FROM Dimension.City AS c INNER JOIN RowsToCloseOff AS rtco ON c.[WWI City ID] = rtco.[WWI City ID]
+    WHERE c.[Valid To] = @EndOfTime;
+
+    INSERT Dimension.City ([WWI City ID], City, [Location], [Valid From], [Valid To], [Lineage Key])
+    SELECT [WWI City ID], City, [Location], [Valid From], [Valid To], @LineageKey FROM Integration.City_Staging;
+    COMMIT;
+END;""",
+    "Integration/Functions/DateColumns.sql": """CREATE FUNCTION Integration.DateColumns(@Date date)
+RETURNS TABLE
+AS
+RETURN
+SELECT @Date AS [Date]                 -- 2013-01-01
+     , DATENAME(day, @Date) AS [Day]   -- 1, not 01
+""",
+    "Integration/Stored Procedures/PopulateDate.sql": """CREATE PROCEDURE Integration.PopulateDate
+@YearNumber int
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    DECLARE @DateCounter date = DATEFROMPARTS(@YearNumber, 1, 1);
+    BEGIN TRY;
+        WHILE YEAR(@DateCounter) = @YearNumber
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM Dimension.[Date] WHERE [Date] = @DateCounter)
+            BEGIN
+                INSERT Dimension.[Date] ([Date], [Day]) SELECT [Date], [Day] FROM Integration.DateColumns(@DateCounter);
+            END;
+            SET @DateCounter = DATEADD(day, 1, @DateCounter);
+        END;
+    END TRY
+    BEGIN CATCH
+        THROW;
+    END CATCH;
+END;""",
+}
+
+
+def test_wwi_like_dimensions_become_dbt_models(capsys, tmp_path):
+    """WWI's dimensions: history that comes with the staged rows, closed with their own Valid From, and a date
+    dimension a loop fills a day at a time from an inline function. Names with spaces, a key from a sequence."""
+    (tmp_path / "ssis").mkdir()
+    sql = ["INSERT INTO Integration.Lineage (TableName, Started) VALUES (N'City', SYSDATETIME())",
+           "EXEC Integration.MigrateStagedCityData;",
+           "DECLARE @YearNumber int =  YEAR(SYSUTCDATETIME());\n\nEXEC Integration.PopulateDate @YearNumber;",
+           *WWI_DW_SQL[3:]]                         # staging given its keys in place, then the fact
+    (tmp_path / "ssis" / "DailyETL.dtsx").write_bytes(_package(WWI_FLOWS, sql))
+    for rel, text in WWI_DDL.items():
+        f = tmp_path / "sql" / "WWI_DW" / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text)
+    code, doc = run(capsys, "migrate-dbt", "--dir", str(tmp_path / "ssis"), "--sql", str(tmp_path / "sql"),
+                    "--out", str(tmp_path / "dbt"))
+    assert code == 0, doc
+    status = {m["model"]: m for m in doc["models"]}
+    city = (tmp_path / "dbt" / "models/gold/wwi_dw_dimension/city.sql").read_text()
+    assert status["models/gold/wwi_dw_dimension/city.sql"]["status"] == "review", status
+    assert "materialized='incremental', unique_key='[City Key]'" in city
+    assert "FROM {{ this }} AS c" in city and "rtco.[Valid From] AS [Valid To]" in city     # the UPDATE's rows
+    assert "RowsToCloseOff as (" in city and "dbo.rowstocloseoff" not in city.lower()
+    assert "c.[Valid To] = CAST('99991231 23:59:59.9999999' AS DATETIME2(6))" in city
+    assert "(select coalesce(max([City Key]), 0) from {{ this }}) + row_number()" in city   # after the last key
+    assert "{{ var('lineage_key', 0) }} AS [Lineage Key]" in city                            # the run, not Lineage
+    assert "cast(Location as varbinary(max)) as Location" in city
+    assert "numbered by the sequence Sequences.CityKey" in city
+    date = (tmp_path / "dbt" / "models/gold/wwi_dw_dimension/date.sql").read_text()
+    assert status["models/gold/wwi_dw_dimension/date.sql"]["status"] == "review", status
+    assert "DATEFROMPARTS(YEAR(SYSUTCDATETIME()), 1, 1)" in date                              # the EXEC's value
+    assert "DATENAME(day, counter.v) AS [Day]" in date and "FROM counter" in date
+    assert "AND NOT EXISTS (SELECT 1 FROM {{ this }} AS t WHERE t.Date = c.v)" in date
+    assert (tmp_path / "dbt" / "macros/ssisbliss_rows.sql").exists()
+    # the fact reads staging the package gave its keys in place: the source does not have them, so it says so
+    sale = status["models/gold/wwi_dw_fact/sale.sql"]
+    assert sale["status"] == "draft" and any("updates in place" in t for t in sale["todo"]), sale

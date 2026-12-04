@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- `ssisbliss migrate-dbt` translates an SCD type 2 whose new rows bring their own validity (the `UPDATE` closes
+  current rows with `s.[Valid From]`) as an incremental model that closes and adds rows as the procedure did. A
+  dbt snapshot is no longer used for it, and `migrate-layers` plans it that way. A `WHILE` loop that steps a counter
+  becomes the counter's values as rows. An inline table-valued function becomes its SELECT. A procedure's
+  parameters get what the `EXEC` passes. A variable read from a control table becomes a dbt var, and a string
+  variable keeps its declared type, so `'9999-12-31 23:59:59.9999999'` still equals a `datetime2(6)` end date.
+- `ssisbliss migrate-dbt` reads column and table names with spaces (`[City Key]`, `[Payment Method]`) and keys
+  numbered by a sequence. Model and source names lose their spaces (`payment_method`). `geography` and `geometry`
+  columns become `varbinary(max)`. `DATENAME` is kept as written: it was rewritten to `FORMAT` patterns that give
+  other values. A model that reads a table its package updates in place before the load is a draft with a TODO.
 - `ssisbliss migrate-layers` maps by schema when a database's schemas do different work (staging, control and the
   dimensional model in one database). Each schema gets its own role as `database.schema`, and `--map` and
   `[migration]` accept `database.schema` keys. Control tables in a schema with data go to `meta`. Staging that is

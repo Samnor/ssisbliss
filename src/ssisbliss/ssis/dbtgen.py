@@ -8,7 +8,10 @@ a model the translation could not finish is a draft, with what is left marked TO
   INSERT ... SELECT    a model; CTEs kept, temp tables (#x) become CTEs, several loads into one table UNION ALL
   MERGE                an incremental model on the MERGE's key; an IDENTITY key keeps its numbers
   SCD type 2 by hand   an UPDATE that closes current rows and an INSERT of new ones: a snapshot, and a model over
-                       it with the old table's key and validity columns
+                       it with the old table's key and validity columns; when the new rows bring their own validity
+                       (SET [Valid To] = s.[Valid From]), an incremental model that does what the procedure did
+  loops                a WHILE loop over a counter: the counter's values as rows; an inline table-valued function
+                       is its SELECT, and a procedure's parameters are what the EXEC passes
   data flows           OLE DB sources, Derived Column, Data Conversion, Lookup, Conditional Split, Aggregate,
                        Multicast, Row Count and Sort, into an OLE DB destination; SSIS expressions become T-SQL
 
@@ -37,8 +40,13 @@ class Column:
     name: str
     type: str
     nullable: bool = True
-    identity: bool = False
+    identity: bool = False           # numbered by the table: IDENTITY, or a DEFAULT from a sequence
     key: bool = False
+    sequence: str = ""
+
+    @property
+    def numbered(self) -> str:
+        return f"numbered by the sequence {self.sequence}" if self.sequence else "an IDENTITY"
 
 
 @dataclass
@@ -50,7 +58,8 @@ class Table:
         return next((c for c in self.columns if c.name.lower() == name.lower()), None)
 
 
-_CREATE_TABLE = re.compile(r"\bCREATE\s+TABLE\s+(\[?\w+\]?(?:\s*\.\s*\[?\w+\]?)?)\s*\(", re.I)
+_NAME = r"(?:\[[^\]]+\]|\w+)"
+_CREATE_TABLE = re.compile(rf"\bCREATE\s+TABLE\s+({_NAME}(?:\s*\.\s*{_NAME})?)\s*\(", re.I)
 _TABLE_CONSTRAINT = ("CONSTRAINT", "PRIMARY", "UNIQUE", "INDEX", "FOREIGN", "CHECK", "PERIOD")
 
 
@@ -86,7 +95,7 @@ def read_tables(root) -> dict[str, Table]:
     root = Path(root)
     out = {}
     for f in sorted(root.rglob("*.sql")):
-        text = f.read_text(encoding="utf-8-sig", errors="replace")
+        text = re.sub(r"--[^\n]*", "", f.read_text(encoding="utf-8-sig", errors="replace"))
         for m in _CREATE_TABLE.finditer(text):
             body = _balanced(text, m.end() - 1)
             if body is None:
@@ -104,20 +113,44 @@ def read_tables(root) -> dict[str, Table]:
                 if p.split()[0].upper() in _TABLE_CONSTRAINT:
                     k = re.search(r"PRIMARY\s+KEY\s*(?:CLUSTERED|NONCLUSTERED)?\s*\(([^)]*)\)", p, re.I)
                     if k:
-                        keys |= {c.strip().split()[0].strip("[]").lower() for c in k.group(1).split(",")}
+                        keys |= {re.match(rf"\s*({_NAME})", c).group(1).strip("[]").lower()
+                                 for c in k.group(1).split(",")}
                     continue
-                c = re.match(r"\[?([^\]\s]+)\]?\s+(\[?\w+\]?(?:\s*\([^)]*\))?)(.*)", p, re.S)
-                if not c or re.match(r"AS\b", c.group(2), re.I):
+                c = re.match(r"(?:\[([^\]]+)\]|(\S+))\s+((?:\[?\w+\]?\s*\.\s*)?\[?\w+\]?(?:\s*\([^)]*\))?)(.*)",
+                             p, re.S)
+                if not c or re.match(r"AS\b", c.group(3), re.I):
                     continue          # a computed column
-                rest = c.group(3)
-                cols.append(Column(c.group(1), re.sub(r"[\s\[\]]", "", c.group(2)),
+                rest = c.group(4)
+                seq = re.search(r"\bNEXT\s+VALUE\s+FOR\s+([\[\]\w.]+)", rest, re.I)
+                cols.append(Column(c.group(1) or c.group(2), re.sub(r"[\s\[\]]", "", c.group(3)),
                                    nullable=not re.search(r"\bNOT\s+NULL\b|\bPRIMARY\s+KEY\b", rest, re.I),
-                                   identity=bool(re.search(r"\bIDENTITY\b", rest, re.I)),
-                                   key=bool(re.search(r"\bPRIMARY\s+KEY\b", rest, re.I))))
+                                   identity=bool(seq or re.search(r"\bIDENTITY\b", rest, re.I)),
+                                   key=bool(re.search(r"\bPRIMARY\s+KEY\b", rest, re.I)),
+                                   sequence=seq.group(1).replace("[", "").replace("]", "") if seq else ""))
             for col in cols:
                 if col.name.lower() in keys:
                     col.key, col.nullable = True, False
             out[f"{db}.{schema}.{table}".lower()] = Table(f"{schema}.{table}", cols)
+    return out
+
+
+_CREATE_FUNCTION = re.compile(rf"\bCREATE\s+(?:OR\s+ALTER\s+)?FUNCTION\s+({_NAME}(?:\s*\.\s*{_NAME})?)\s*\(([^)]*)\)"
+                              r"\s*RETURNS\s+TABLE\b.*?\bRETURN\b\s*(.*?)\s*(?:^\s*GO\s*$|\Z)", re.I | re.S | re.M)
+
+
+def read_functions(root) -> dict[str, tuple[list[str], str]]:
+    """Inline table-valued functions in a database project (RETURNS TABLE AS RETURN SELECT ...): schema.name (lower
+    case) -> (the parameters' names, the SELECT)."""
+    out = {}
+    for f in sorted(Path(root).rglob("*.sql")):
+        text = f.read_text(encoding="utf-8-sig", errors="replace")
+        for m in _CREATE_FUNCTION.finditer(text):
+            name = [p.strip("[] ") for p in m.group(1).split(".")]
+            body = m.group(3).strip().rstrip(";").strip()
+            while body.startswith("(") and _balanced(body, 0) is not None and len(_balanced(body, 0)) == len(body) - 2:
+                body = body[1:-1].strip()
+            params = re.findall(r"@\w+", m.group(2))
+            out[".".join((["dbo"] if len(name) == 1 else []) + name).lower()] = (params, body)
     return out
 
 
@@ -133,6 +166,7 @@ class Load:
     flow: Task | None = None
     dest: Component | None = None
     raw: str = ""                    # a statement that did not parse
+    script: str = ""                 # the SQL text it came from, as written (a loop around it is only here)
 
 
 def _writes(tree) -> bool:
@@ -154,11 +188,14 @@ def collect_loads(packages: dict[str, Package], procedures: dict) -> dict[str, l
             elif _writes(tree):
                 for w in sql_tables(tree.sql(dialect="tsql"))[1]:
                     if not w.split(".")[-1].startswith("#"):
-                        loads.setdefault(qualified(w, db).lower(), []).append(Load(where, db, tree, trees))
+                        loads.setdefault(qualified(w, db).lower(), []).append(Load(where, db, tree, trees,
+                                                                                   script=text))
         for call in layers._exec_calls(text, db):
             found = procedures.get(call)
             if found and depth < 5:
-                sql(found[1], found[0], f"{where} -> {call}", depth + 1)
+                from . import tsqlrewrite as rw
+                bound = rw.bound_parameters(text, call, found[2] if len(found) > 2 else [])
+                sql(f"{bound}\n{found[1]}" if bound else found[1], found[0], f"{where} -> {call}", depth + 1)
 
     for key in sorted(packages):
         p = packages[key]
@@ -243,9 +280,10 @@ class Resolver:
     """Where a table the old SQL reads is in the dbt project: source() for bronze and the archives, ref() for a
     model, followed through unchanged staging copies to the table they copy."""
 
-    def __init__(self, doc: dict, copies: dict[str, str], ddl: dict[str, Table]):
+    def __init__(self, doc: dict, copies: dict[str, str], ddl: dict[str, Table], functions: dict | None = None):
         self.rows = {r["source"]: r for r in doc["tables"]}
-        self.copies, self.ddl = copies, ddl
+        self.copies, self.ddl, self.functions = copies, ddl, functions or {}
+        self.updated: dict[str, str] = {}     # a source table the packages UPDATE in place -> where
         self.sources: dict[str, dict] = {}
 
     def __call__(self, table: str) -> str | None:
@@ -260,9 +298,13 @@ class Resolver:
             db = named.group(1) if named else db
             item, tschema = ((row.get("target") or "").split(".") + ["", ""])[:2]
             src = self.sources.setdefault(db, {"database": item, "schema": tschema or schema, "tables": {}})
-            src["tables"][name] = self.ddl[t].name.split(".")[-1] if t in self.ddl else name
-            return f"{{{{ source('{db}', '{name}') }}}}"
+            src["tables"][layers.dbt_name(name)] = self.ddl[t].name.split(".")[-1] if t in self.ddl else name
+            return f"{{{{ source('{db}', '{layers.dbt_name(name)}') }}}}"
         return f"{{{{ ref('{d['name']}') }}}}"
+
+    def control(self, table: str) -> bool:
+        """A table the layer map puts in meta: a run log, a watermark, a lineage table."""
+        return (self.rows.get(table) or {}).get("layer") == "meta"
 
 
 class Renderer:
@@ -290,7 +332,7 @@ class Renderer:
             if ident.args.get("temporary") or tbl.name.startswith("#"):
                 tbl.set("this", exp.to_identifier("tmp_" + tbl.name.lstrip("#")))
                 continue
-            if not tbl.db and not tbl.catalog and tbl.name.lower() in ctes:
+            if not tbl.db and not tbl.catalog and (tbl.name.lower() in ctes or tbl.name in self.jinja):
                 continue
             parts = [tbl.catalog, tbl.db or ("dbo" if tbl.catalog else ""), tbl.name]
             name = table_name([p for p in parts if p] if not tbl.catalog else parts)
@@ -314,6 +356,10 @@ class Renderer:
                 self.model.notes.append("reads its own table: {{ this }} is the table dbt built last time")
                 continue
             ref = self.resolve(full)
+            if ref and full in self.resolve.updated:
+                self.model.todo.append(f"reads {full}, which {self.resolve.updated[full]} updates in place before "
+                                       f"this load (the source does not have what it sets): fold that UPDATE into "
+                                       f"this model")
             if ref:
                 self._swap(tbl, ref)
             else:
@@ -365,6 +411,15 @@ class Renderer:
     def sql(self, tree) -> str:
         return self.text(self.rewrite(self.tables(tree)).sql(dialect="tsql", pretty=True))
 
+    def reads_control(self, sql: str) -> bool:
+        """True when the SQL reads tables and every one of them is a control table."""
+        read = [qualified(t, self.db).lower() for t in sql_tables(sql)[0]]
+        return bool(read) and all(self.resolve.control(t) for t in read)
+
+    def inline(self, tree, text: str) -> None:
+        from . import tsqlrewrite as rw
+        rw.inline_variables(tree, text, self.model.notes, self._placeholder, self.reads_control)
+
     def text(self, s: str) -> str:
         for k, v in self.jinja.items():
             s = s.replace(k, v)
@@ -395,7 +450,7 @@ def _projection(columns: list[str], table: Table | None, cut: bool, model: Model
             if c.identity:
                 keys = order or [x for x in columns][:1]
                 out.append(f"cast(row_number() over (order by {', '.join(q(k) for k in keys)}) as {t}) as {q(c.name)}")
-                model.notes.append(f"{c.name} was an IDENTITY: numbered here by {', '.join(keys)}, so its numbers "
+                model.notes.append(f"{c.name} was {c.numbered}: numbered here by {', '.join(keys)}, so its numbers "
                                    f"differ from the old ones (migrate-verify compares it by the row it stands for)")
             else:
                 out.append(f"cast(null as {t}) as {q(c.name)}")
@@ -459,8 +514,15 @@ def _insert_parts(load: Load, r: Renderer, table: Table | None) -> tuple[list[tu
                                   for p, c in zip(first.expressions, cols, strict=True)])
     elif cols:
         raise _Unfinished(f"the INSERT names {len(cols)} columns and the SELECT gives {len(first.expressions)}")
-    rw.inline_variables(query, rw.script(load.text), r.model.notes, r._placeholder)
+    rw.inline_functions(query, r.resolve.functions, r.model.notes)
+    loop = rw.counter_loop(load.script, query, r.model.notes, r._placeholder("({{ ssisbliss_rows() }})")) \
+        if load.script else None
+    if loop is not None:
+        r.ctes.add("counter")
+    r.inline(query, rw.script(load.text))
     ctes = _temp_ctes(query, load, r)
+    if loop is not None:
+        ctes.insert(0, ("counter", _counter(loop, load, r)))
     key = "with_" if "with_" in query.arg_types else "with"
     own = query.args.get(key)
     if own is not None:
@@ -475,6 +537,26 @@ def _insert_parts(load: Load, r: Renderer, table: Table | None) -> tuple[list[tu
                 ctes.append((c.alias_or_name, r.sql(c.this)))
         query.set(key, None)
     return ctes, r.sql(query), cols or [p.alias_or_name for p in first.expressions]
+
+
+def _counter(loop, load: Load, r: Renderer) -> str:
+    """The CTE of a WHILE loop's counter values. IF NOT EXISTS around the INSERT makes the model incremental,
+    adding only the values not there yet; without it every run adds them again, as every run of the loop did."""
+    from . import tsqlrewrite as rw
+    r.inline(loop.counter, rw.script(load.text))
+    text = r.sql(loop.counter)
+    m = r.model
+    m.uses_rows, m.materialized = True, "incremental"
+    if loop.guard is None:
+        m.notes.append("the loop inserts every value each run: an incremental model that adds them again each run")
+        return text
+    table, column = loop.guard
+    if qualified(table_name([x.strip("[] ") for x in table.split(".")]), r.db).lower() != m.table:
+        raise _Unfinished(f"the loop skips values found in {table}, not in the table it loads")
+    m.notes.append(f"IF NOT EXISTS skipped values already in the table: an incremental model that adds only the "
+                   f"values whose {column} is not there yet")
+    return (text + f"\n{{% if is_incremental() %}}\n  AND NOT EXISTS (SELECT 1 FROM {{{{ this }}}} AS t "
+                   f"WHERE t.{q(column)} = c.v)\n{{% endif %}}")
 
 
 def _temp_ctes(query, load: Load, r: Renderer, seen: set[str] | None = None, before: int | None = None
@@ -518,7 +600,7 @@ def _temp_ctes(query, load: Load, r: Renderer, seen: set[str] | None = None, bef
                 listed = [c.name for c in s.this.expressions] if isinstance(s.this, exp.Schema) else None
                 fill = _fill_columns(fill, listed, columns, created)
                 columns = columns or [p.alias_or_name for p in _leftmost(fill).expressions]
-            rw.inline_variables(fill, text, r.model.notes, r._placeholder)
+            r.inline(fill, text)
             out += _temp_ctes(fill, load, r, seen, before=i)
             r.ctes.add(cte)
             out.append((cte, r.sql(fill)))
@@ -626,8 +708,8 @@ def merge_model(m: Model, load: Load, r: Renderer, table: Table | None) -> None:
         return
     rest = _projection(cols, table, False, m)
     rest = [x for x in rest if not x.endswith(f" as {q(ident.name)}")]
-    m.notes = [n for n in m.notes if not n.startswith(f"{ident.name} was an IDENTITY")]
-    m.notes.append(f"{ident.name} was an IDENTITY: new rows get the next numbers, rows already there keep theirs")
+    m.notes = [n for n in m.notes if not n.startswith(f"{ident.name} was ")]
+    m.notes.append(f"{ident.name} was {ident.numbered}: new rows get the next numbers, rows already there keep theirs")
     t = fabric_type(ident.type)
     on = " and ".join(f"t.{q(k)} = loaded.{q(k)}" for k in key_cols)
     order = ", ".join(f"loaded.{q(k)}" for k in key_cols)
@@ -726,6 +808,104 @@ def scd_model(m: Model, snap: Model, load: Load, update, r: Renderer, table: Tab
 
 def _outputs(c: Component) -> list:
     return [o for o in c.element.findall("outputs/output") if o.get("isErrorOut") != "true"]
+
+
+def closes_from_source(update) -> bool:
+    """True when the UPDATE closes rows with a value the new rows bring (SET [Valid To] = s.[Valid From]): the
+    history comes with the source's rows, each with its own validity, rather than being dated by the load."""
+    from sqlglot import exp
+    alias = update.this.alias_or_name.lower()
+    return any(isinstance(e, exp.EQ) and isinstance(e.expression, exp.Column) and e.expression.table
+               and e.expression.table.lower() != alias for e in update.expressions)
+
+
+def scd_incremental(m: Model, ins: Load, upd: Load, r: Renderer, table: Table | None) -> None:
+    """An SCD type 2 whose new rows bring their own validity (closes_from_source): an incremental model that does
+    what the procedure did. The UPDATE becomes the rows it changes, read from {{ this }}; the INSERT the new
+    rows, numbered after the last key; dbt merges both on the table's key. A dbt snapshot would date each
+    version by the run instead, and takes one row per key a run, where these loads bring every version."""
+    from sqlglot import exp
+
+    from . import tsqlrewrite as rw
+    if table is None:
+        raise _Unfinished("no CREATE TABLE for the table in --sql: the key to merge the closed rows on is not known")
+    update = upd.tree
+    alias = update.this.alias_or_name
+    from_ = update.args.get("from_") or update.args.get("from")
+    base = from_.this if from_ is not None else None
+    if not isinstance(base, exp.Table) or base.alias_or_name.lower() != alias.lower():
+        raise _Unfinished("the UPDATE that closes rows does not start its FROM with the table it updates")
+    ident = next((c for c in table.columns if c.identity), None)
+    keys = [c.name for c in table.columns if c.key]
+    unique = [ident.name] if ident else keys
+    if not unique:
+        raise _Unfinished("the table has no key to merge the closed rows on: give it a PRIMARY KEY in --sql")
+    joins = list(base.args.get("joins") or []) + list(from_.args.get("joins") or []) + \
+        list(update.args.get("joins") or [])
+    pairs = [p for j in joins if j.args.get("on") is not None for p in _key_pairs(j.args["on"], alias.lower())]
+    sets = {}
+    for e in update.expressions:
+        if not isinstance(e, exp.EQ) or not isinstance(e.this, exp.Column):
+            raise _Unfinished(f"the UPDATE that closes rows sets {e.sql(dialect='tsql')}")
+        sets[e.this.name.lower()] = e.expression
+    unknown = [c for c in sets if table.column(c) is None]
+    if unknown:
+        raise _Unfinished(f"the UPDATE sets {', '.join(unknown)}, which the CREATE TABLE does not have")
+
+    ctes, body, cols = _insert_parts(ins, r, table)          # the new rows, variables put in
+    m.loads.append(ins.where)
+    lines = _projection(cols, table, False, m)
+    m.notes = [n for n in m.notes if not (ident and n.startswith(f"{ident.name} was "))]
+
+    closing = exp.Select(expressions=[exp.alias_(sets[c.name.lower()].copy() if c.name.lower() in sets
+                                                 else exp.column(c.name, alias, quoted=None), c.name)
+                                      for c in table.columns])
+    plain = base.copy()
+    plain.set("joins", None)
+    closing = closing.from_(plain)
+    for j in joins:
+        closing = closing.join(j.copy())
+    if update.args.get("where") is not None:
+        closing = closing.where(update.args["where"].this.copy())
+    r.inline(closing, rw.script(upd.text))
+    own = update.args.get("with_") or update.args.get("with")
+    close_ctes = [(c.alias_or_name, r.sql(c.this)) for c in (own.expressions if own is not None else [])]
+    r.ctes |= {n.lower() for n, _ in close_ctes}
+    clash = {n.lower() for n, _ in close_ctes} & ({n.lower() for n, _ in ctes} | {"loaded", "closed"})
+    if clash:
+        raise _Unfinished(f"the UPDATE and the INSERT use the same CTE names ({', '.join(sorted(clash))})")
+    m.loads.append(upd.where) if upd.where not in m.loads else None
+    close_ctes.append(("closed", r.sql(closing)))
+
+    order = [p[0] for p in pairs][:1] + [c for c in (e.expression.name for e in update.expressions
+                                                      if isinstance(e.expression, exp.Column))
+                                         if table.column(c) is not None]
+    order = order or [c for c in cols][:1]
+    typed = [f"cast({q(c.name)} as {fabric_type(c.type)}) as {q(c.name)}" for c in table.columns]
+    first = list(lines)
+    later = list(lines)
+    if ident is not None:
+        t, k = fabric_type(ident.type), q(ident.name)
+        by = ", ".join(q(c) for c in order)
+        at = next(i for i, x in enumerate(lines) if x.endswith(f" as {k}"))
+        first[at] = f"cast(row_number() over (order by {by}) as {t}) as {k}"
+        later[at] = (f"cast((select coalesce(max({k}), 0) from {{{{ this }}}}) + row_number() over (order by {by}) "
+                     f"as {t}) as {k}")
+        m.notes.append(f"{ident.name} was {ident.numbered}: new rows are numbered after the last key, by "
+                       f"{', '.join(order)} (migrate-verify compares it by the row it stands for)")
+    m.materialized = "incremental"
+    m.config["unique_key"] = q(unique[0]) if len(unique) == 1 else [q(k) for k in unique]
+    m.notes.append(f"history that comes with the source's rows (the UPDATE closes current rows with "
+                   f"{', '.join(e.expression.sql(dialect='tsql') for e in update.expressions if isinstance(e.expression, exp.Column))}"
+                   f"): an incremental model that closes them and adds the new ones on {', '.join(unique)}, as the "
+                   f"procedure did")
+    m.sql = (_with(ctes + [("loaded", body)]).rstrip("\n")
+             + "{% if is_incremental() %},\n"
+             + ",\n".join(f"{q(n)} as (\n{_indent(b)}\n)" for n, b in close_ctes)
+             + "{% endif %}\n"
+             + "{% if is_incremental() %}\n" + _select(later, "loaded")
+             + "\nunion all\n" + _select(typed, "closed")
+             + "\n{% else %}\n" + _select(first, "loaded") + "\n{% endif %}")
 
 
 def _lineage_ref(value: str | None) -> str:
@@ -1034,13 +1214,20 @@ def _folder_settings(models: list[Model], rows: dict) -> dict[str, dict]:
 
 
 def scaffold(packages: dict[str, Package], settings, procedures: dict, ddl: dict[str, Table],
-             name: str = "estate") -> dict:
+             name: str = "estate", functions: dict | None = None) -> dict:
     """The dbt project's files and what was translated, per model. Writes nothing."""
     doc = layers.layer_map(packages, settings, with_tables=True, procedures=procedures)
     rows = {r["source"]: r for r in doc["tables"]}
     roles = {d["database"]: d["role"] for d in doc["databases"]}
-    resolve = Resolver(doc, copies_of(packages, procedures, roles), ddl)
+    resolve = Resolver(doc, copies_of(packages, procedures, roles), ddl, functions)
     loads = collect_loads(packages, procedures)
+    from sqlglot import exp
+    for table, found in loads.items():
+        row = rows.get(table) or {}
+        if "source" in (row.get("dbt") or {}):
+            ups = [x.where for x in found if isinstance(x.tree, exp.Update)]
+            if ups:
+                resolve.updated[table] = ups[0]
     models: list[Model] = []
     for row in doc["tables"]:
         d = row.get("dbt") or {}
@@ -1100,6 +1287,10 @@ def _translate(m: Model, loads: list[Load], resolve: Resolver, table: Table | No
     inserts = [w for w in writes if isinstance(w.tree, exp.Insert)]
     if updates and inserts and len(updates) == 1 and len(inserts) == 1 and updates[0].text is inserts[0].text and \
             (updates[0].tree.args.get("from_") or updates[0].tree.args.get("from") or updates[0].tree.args.get("joins")):
+        if closes_from_source(updates[0].tree):
+            m.path = f"models/{target['folder']}/{m.name}.sql"
+            scd_incremental(m, inserts[0], updates[0], Renderer(resolve, m, inserts[0].db), table)
+            return
         snap = Model(m.table, f"{m.name}_snapshot", f"snapshots/{target['folder']}/{m.name}_snapshot.sql")
         r = Renderer(resolve, snap, inserts[0].db)
         scd_model(m, snap, inserts[0], updates[0].tree, r, table, target)

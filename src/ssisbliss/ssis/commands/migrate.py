@@ -160,15 +160,16 @@ def cmd_migrate_dbt(a) -> Reply:
     if out.is_dir() and any(out.iterdir()) and not a.force:
         raise ValueError(f"--out {a.out} holds files: give an empty folder, or --force to write over them")
     packages, source = read_estate(a)
-    procedures, ddl = {}, {}
+    procedures, ddl, functions = {}, {}, {}
     for d in a.sql:
         if not Path(d).is_dir():
             raise ValueError(f"--sql {d}: not a folder (give the database project's folder)")
         procedures |= layers.read_procedures(Path(d))
         ddl |= dbtgen.read_tables(Path(d))
+        functions |= dbtgen.read_functions(Path(d))
     if not re.fullmatch(r"[a-z_][a-z0-9_]*", a.name):
         raise ValueError(f"--name {a.name!r}: a dbt project name is lower case letters, digits and _")
-    result = dbtgen.scaffold(packages, settings, procedures, ddl, a.name)
+    result = dbtgen.scaffold(packages, settings, procedures, ddl, a.name, functions)
     for rel, text in result["files"].items():
         path = out / rel
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -6,14 +6,18 @@
   FOR XML PATH    STUFF((SELECT ',' + x ... FOR XML PATH('')), 1, 1, '') becomes STRING_AGG ... WITHIN GROUP
   PIVOT           a CASE per value with GROUP BY the other columns, which is what PIVOT does
   cursor          a cursor that inserts each row it fetches and keeps running sums: one SELECT with SUM() OVER
-  variables       a variable becomes what the SQL sets it to (a literal, the clock, a scalar subquery); a batch id
-                  from SCOPE_IDENTITY() becomes a dbt var
+  variables       a variable becomes what the SQL sets it to (a literal, the clock, a scalar subquery), a string
+                  in the variable's type; a batch id from SCOPE_IDENTITY(), or a value from control tables, a dbt var
+  parameters      a procedure's parameters are what the EXEC that runs it passes
+  functions       an inline table-valued function in FROM becomes its SELECT
+  WHILE loop      a counter stepped by a constant: its values as rows, and the INSERT reads them once
 
 What none of these covers raises Unfinished with what is left for a person.
 """
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 
 class Unfinished(Exception):
@@ -49,6 +53,16 @@ def assignments(name: str, text: str) -> list[tuple[str, str]]:
     for m in re.finditer(rf"\b(?:SET|SELECT)\s+{re.escape(name)}\s*=\s*([^;\n]+)", text, re.I):
         found.append((m.start(), "SET", m.group(1).strip()))
     return [(k, v) for _, k, v in sorted(found)]
+
+
+def declared_type(name: str, text: str) -> str | None:
+    """The type a DECLARE gives a T-SQL variable."""
+    for m in re.finditer(r"\bDECLARE\s+([^;\n]+)", text, re.I):
+        for item in _top_commas(m.group(1)):
+            hit = re.match(rf"\s*{re.escape(name)}\s+(?:AS\s+)?(\w+\s*(?:\([^)]*\))?)", item, re.I)
+            if hit:
+                return hit.group(1)
+    return None
 
 
 def assigned(name: str, text: str) -> list[str]:
@@ -361,9 +375,10 @@ def cursor_select(text: str, insert, notes: list[str]):
 _RUN_ID = re.compile(r"\bSCOPE_IDENTITY\s*\(|@@IDENTITY\b|\bIDENT_CURRENT\s*\(", re.I)
 
 
-def inline_variables(tree, text: str, notes: list[str], jinja) -> None:
+def inline_variables(tree, text: str, notes: list[str], jinja, control=None) -> None:
     """Each @variable in the tree becomes what the text sets it to, once and only once. `jinja(text)` gives a
-    placeholder for a jinja expression."""
+    placeholder for a jinja expression. A value read from control tables (`control(sql)` says so: a run log, a
+    lineage row) is the run's own now: a dbt var named as the variable."""
     import sqlglot
     from sqlglot import exp
     for p in list(tree.find_all(exp.Parameter)):
@@ -383,5 +398,163 @@ def inline_variables(tree, text: str, notes: list[str], jinja) -> None:
                          f"({value}): the dbt run is the batch now; pass it with --vars '{{batch_id: ...}}', or use "
                          f"invocation_id")
             continue
-        p.replace(sqlglot.parse_one(value, dialect="tsql"))
+        if control is not None and control(value):
+            var = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", p.name).lower()
+            p.replace(exp.to_identifier(jinja(f"{{{{ var('{var}', 0) }}}}")))
+            _note(notes, f"{name} came from a control table ({' '.join(value.split())}): the dbt run takes the place "
+                         f"of that row; pass it with --vars '{{{var}: ...}}', or use invocation_id")
+            continue
+        new = sqlglot.parse_one(value, dialect="tsql")
+        kind = declared_type(name, text)
+        if kind and isinstance(new, exp.Literal) and new.is_string:
+            from .ssisexpr import fabric_type        # a string keeps the variable's type: compared as text it
+            kind = fabric_type(kind)                  # would be a datetime2(7), which no Warehouse column equals
+            new = exp.Cast(this=new, to=exp.DataType.build(kind, dialect="tsql"))
+            value = f"{value} as {kind}"
+        p.replace(new)
         _note(notes, f"{name} is put in as what the SQL sets it to: {value}")
+
+
+# ------------------------------------------------------------------------------------- parameters --
+
+_LITERAL = re.compile(r"N?'(?:[^']|'')*'|-?\d+(?:\.\d+)?", re.I)
+
+
+def bound_parameters(caller: str, call: str, params: list[tuple[str, str]]) -> str:
+    """DECLARE statements that give a procedure's parameters what the caller's EXEC of it passes: a literal, or a
+    variable the caller sets once. `call` is the procedure's name (its last part is matched)."""
+    name = call.split(".")[-1]
+    out = []
+    for m in re.finditer(rf"\bEXEC(?:UTE)?\s+(?:@\w+\s*=\s*)?[\w\[\]. ]*?\[?{re.escape(name)}\]?(?=[\s;]|$)([^;\n]*)",
+                         caller, re.I):
+        args = [a.strip() for a in _top_commas(m.group(1)) if a.strip()]
+        for i, arg in enumerate(args):
+            named = re.match(r"(@\w+)\s*=\s*(.+)$", arg, re.S)
+            target = next((p for p in params if named and p[0].lower() == named.group(1).lower()), None) if named \
+                else params[i] if i < len(params) else None
+            value = (named.group(2) if named else arg).strip()
+            value = re.sub(r"\s+OUT(?:PUT)?$", "", value, flags=re.I)
+            if target is None:
+                continue
+            if re.fullmatch(r"@\w+", value):
+                set_to = assigned(value, caller)
+                if len(set(set_to)) != 1:
+                    continue
+                value = set_to[0]
+            elif not _LITERAL.fullmatch(value):
+                continue
+            out.append(f"DECLARE {target[0]} {target[1]} = {value};")
+        break
+    return "\n".join(out)
+
+
+# -------------------------------------------------------------------------------------- functions --
+
+def inline_functions(tree, functions: dict, notes: list[str]) -> None:
+    """A call of an inline table-valued function (RETURNS TABLE AS RETURN SELECT ...) in FROM becomes its SELECT,
+    with the parameters put in: a Warehouse needs no function, and the rewrites see the SQL it runs.
+    `functions` maps schema.name (lower case) -> (parameters, SELECT text)."""
+    import sqlglot
+    from sqlglot import exp
+    for tbl in list(tree.find_all(exp.Table)):
+        call = tbl.this
+        if not isinstance(call, exp.Anonymous):
+            continue
+        key = f"{(tbl.db or 'dbo')}.{call.name}".lower()
+        if key not in functions:
+            continue
+        params, text = functions[key]
+        body = sqlglot.parse_one(text, dialect="tsql")
+        args = list(call.expressions)
+        if len(args) != len(params):
+            raise Unfinished(f"{key} is called with {len(args)} values for {len(params)} parameters")
+        values = {p.lower(): a for p, a in zip(params, args, strict=True)}
+        for prm in list(body.find_all(exp.Parameter)):
+            v = values.get("@" + prm.name.lower())
+            if v is not None:
+                prm.replace(v.copy())
+        alias = tbl.args.get("alias") or exp.TableAlias(this=exp.to_identifier(call.name))
+        tbl.replace(exp.Subquery(this=body, alias=alias.copy()))
+        _note(notes, f"the function {key} is put in as the SELECT it returns")
+
+
+# --------------------------------------------------------------------------------- counter loops --
+
+_STEP = re.compile(r"^DATEADD\s*\(\s*(\w+)\s*,\s*(\d+)\s*,\s*(@\w+)\s*\)$|^(@\w+)\s*\+\s*(\d+)$", re.I)
+_UNIT_ROWS = {"day": 730000, "dd": 730000, "d": 730000, "week": 104000, "wk": 104000, "ww": 104000,
+              "month": 24000, "mm": 24000, "m": 24000, "quarter": 8000, "qq": 8000, "q": 8000,
+              "year": 2000, "yy": 2000, "yyyy": 2000}
+
+
+@dataclass
+class Loop:
+    variable: str             # @DateCounter
+    counter: object           # the SELECT of the counter's values (column v), variables not yet put in
+    guard: tuple | None       # (table, column): IF NOT EXISTS (SELECT 1 FROM table WHERE column = @v)
+
+
+def counter_loop(text: str, query, notes: list[str], rows: str) -> Loop | None:
+    """A WHILE loop that steps a counter and runs the INSERT once a value (DECLARE @v = start; WHILE cond BEGIN
+    [IF NOT EXISTS (SELECT 1 FROM t WHERE c = @v)] INSERT ... @v ...; SET @v = DATEADD(unit, k, @v) END): the
+    counter's values as rows, and the INSERT's query reading them in place of @v. `rows` is the SQL that gives
+    rows to number. None when the query uses no variable such a loop steps."""
+    import sqlglot
+    from sqlglot import exp
+    used = {"@" + p.name.lower(): "@" + p.name for p in query.find_all(exp.Parameter)}
+    for var in sorted(used.values()):
+        sets = assignments(var, text)
+        if len(sets) != 2 or sets[0][0] != "DECLARE" or sets[1][0] != "SET":
+            continue
+        start, step = sets[0][1], sets[1][1].rstrip(";").strip()
+        m = _STEP.match(step)
+        if not m or (m.group(3) or m.group(4)).lower() != var.lower():
+            continue
+        loop = re.search(r"\bWHILE\b(.+?)\bBEGIN\b(.*?)\bSET\s+" + re.escape(var) + r"\s*=", text, re.I | re.S)
+        if not loop or var.lower() not in loop.group(1).lower():
+            continue
+        cond, body = loop.group(1).strip(), loop.group(2)
+        unit, k = (m.group(1).lower(), int(m.group(2))) if m.group(1) else (None, int(m.group(5)))
+        limit = _UNIT_ROWS.get(unit, 0) if unit else 1000000
+        if not limit:
+            raise Unfinished(f"a WHILE loop steps {var} by DATEADD({unit}, ...): count it by hand")
+        kind = declared_type(var, text)
+        value = (f"DATEADD({unit}, {k} * (n - 1), {start})" if unit else f"{start} + {k} * (n - 1)")
+        if kind:
+            value = f"CAST({value} AS {kind})"
+        counter = sqlglot.parse_one(
+            f"SELECT v FROM (SELECT {value} AS v FROM (SELECT TOP ({limit}) ROW_NUMBER() OVER (ORDER BY (SELECT NULL))"
+            f" AS n FROM {rows} AS r) AS s) AS c WHERE {re.sub(re.escape(var), 'v', cond, flags=re.I)}",
+            dialect="tsql")
+        guard = None
+        g = re.search(r"\bIF\s+NOT\s+EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+([\w\[\]. ]+?)\s+WHERE\s+(\[[^\]]+\]|\w+)\s*=\s*"
+                      + re.escape(var) + r"\s*\)", body, re.I)
+        if g:
+            guard = (g.group(1).strip(), g.group(2).strip("[]"))
+        _bind_counter(query, var)
+        _note(notes, f"the WHILE loop over {var} ({start}, then {step}, while {' '.join(cond.split())}) is the "
+                     f"counter's values as rows: the INSERT runs once for all of them")
+        return Loop(var, counter, guard)
+    return None
+
+
+def _bind_counter(query, var: str) -> None:
+    """@v in the query becomes counter.v; the SELECT that names it reads the counter: as its FROM when it has
+    none (a function's SELECT put in), else joined to what it reads (once per value, as the loop ran it)."""
+    from sqlglot import exp
+    selects = []
+    for p in list(query.find_all(exp.Parameter)):
+        if "@" + p.name.lower() != var.lower():
+            continue
+        sel = p.find_ancestor(exp.Select)
+        p.replace(exp.column("v", "counter"))
+        if sel is not None and all(sel is not s for s in selects):
+            selects.append(sel)
+    for sel in selects:
+        if sel.args.get("group") is not None or sel.args.get("distinct") is not None or sel.args.get("limit") \
+                is not None or any(isinstance(e, exp.AggFunc) for x in sel.expressions for e in x.find_all(exp.AggFunc)):
+            raise Unfinished("the loop's INSERT groups, counts or takes TOP rows each round: join the counter by hand")
+        counter = exp.Table(this=exp.to_identifier("counter"))
+        if (sel.args.get("from_") or sel.args.get("from")) is None:
+            sel.from_(counter, copy=False)
+        else:
+            sel.join(counter, join_type="cross", copy=False)

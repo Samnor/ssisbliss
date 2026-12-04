@@ -128,7 +128,8 @@ def test_variables_are_put_in():
     tree = parse("SELECT a, @batch AS BatchId, @since AS Since FROM t")
     text = "DECLARE @batch int; SET @batch = SCOPE_IDENTITY(); DECLARE @since date = '2026-01-01'"
     rw.inline_variables(tree, text, notes, lambda j: jinja.setdefault(j, "__dbt0__"))
-    assert tree.sql(dialect="tsql") == "SELECT a, __dbt0__ AS BatchId, '2026-01-01' AS Since FROM t"
+    # a string keeps the variable's type: as text it would compare as a datetime2(7) no Warehouse column equals
+    assert tree.sql(dialect="tsql") == "SELECT a, __dbt0__ AS BatchId, CAST('2026-01-01' AS DATE) AS Since FROM t"
     assert "{{ var('batch_id', 0) }}" in jinja and any("batch id" in n for n in notes)
     with pytest.raises(rw.Unfinished, match="does not set"):
         rw.inline_variables(parse("SELECT @p AS x"), "", [], str)
@@ -201,3 +202,55 @@ def test_a_batch_id_is_volatile(hard):
     volatile, _ = answer.volatile_columns(dbtgen.collect_loads(packages, layers.read_procedures(root / "sql")))
     assert "SCOPE_IDENTITY()" in volatile["mart_ops.dbo.customerrank"]["BatchId"]
     assert "mart_ops.dbo.monthlytotals" not in volatile        # FETCH ... INTO sets a cursor's row, not a parameter
+
+
+def test_a_control_table_value_is_a_dbt_var():
+    notes, jinja = [], {}
+    tree = parse("SELECT a, @LineageKey AS [Lineage Key] FROM t")
+    text = "DECLARE @LineageKey int = (SELECT TOP(1) [Lineage Key] FROM Integration.Lineage WHERE x = 1)"
+    rw.inline_variables(tree, text, notes, lambda j: jinja.setdefault(j, "__dbt0__"),
+                        control=lambda sql: "Integration.Lineage" in sql)
+    assert "{{ var('lineage_key', 0) }}" in jinja and any("control table" in n for n in notes)
+
+
+def test_a_procedure_gets_what_the_exec_passes():
+    caller = "DECLARE @YearNumber int =  YEAR(SYSUTCDATETIME());\n\nEXEC Integration.PopulateYear @YearNumber;"
+    assert rw.bound_parameters(caller, "dw.integration.populateyear", [("@YearNumber", "int")]) == \
+        "DECLARE @YearNumber int = YEAR(SYSUTCDATETIME());"
+    assert rw.bound_parameters("EXEC dbo.Load @Days = 7, @Name = N'x'", "db.dbo.load",
+                               [("@Name", "nvarchar(10)"), ("@Days", "int")]) == \
+        "DECLARE @Days int = 7;\nDECLARE @Name nvarchar(10) = N'x';"
+    assert rw.bound_parameters("EXEC dbo.Load ?", "db.dbo.load", [("@Days", "int")]) == ""   # a package's value
+
+
+DATE_LOOP = """DECLARE @YearNumber int = 2026;
+DECLARE @DateCounter date = DATEFROMPARTS(@YearNumber, 1, 1);
+WHILE YEAR(@DateCounter) = @YearNumber
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM Dimension.[Date] WHERE [Date] = @DateCounter)
+    BEGIN
+        INSERT Dimension.[Date] ([Date], [Day]) SELECT [Date], [Day] FROM Integration.DateColumns(@DateCounter);
+    END;
+    SET @DateCounter = DATEADD(day, 1, @DateCounter);
+END;"""
+
+
+def test_a_counter_loop_is_rows_and_a_function_its_select():
+    import ssisbliss.ssis.deps  # noqa: F401 - keeps DATENAME as written
+    notes = []
+    insert = parse("INSERT Dimension.[Date] ([Date], [Day]) SELECT [Date], [Day] FROM Integration.DateColumns(@DateCounter)")
+    query = insert.expression
+    rw.inline_functions(query, {"integration.datecolumns": (["@Date"], "SELECT @Date AS [Date], DATENAME(day, @Date) AS [Day]")},
+                        notes)
+    loop = rw.counter_loop(DATE_LOOP, query, notes, "rows_here")
+    assert loop.variable == "@DateCounter" and loop.guard == ("Dimension.[Date]", "Date")
+    assert flat(query.sql(dialect="tsql")) == ("SELECT [Date], [Day] FROM (SELECT counter.v AS [Date], DATENAME(day, "
+                                               "counter.v) AS [Day] FROM counter) AS DateColumns")
+    counter = flat(loop.counter.sql(dialect="tsql"))
+    assert "CAST(DATEADD(DAY, 1 * (n - 1), DATEFROMPARTS(@YearNumber, 1, 1)) AS DATE) AS v" in counter
+    assert "FROM rows_here AS r" in counter and counter.endswith("WHERE YEAR(v) = @YearNumber")
+    assert any("WHILE loop over @DateCounter" in n for n in notes) and any("function" in n for n in notes)
+    # a variable set once is no loop; a loop that counts by hour is left for a person
+    assert rw.counter_loop("DECLARE @d date = '2026-01-01'", parse("SELECT @d AS d"), [], "r") is None
+    with pytest.raises(rw.Unfinished, match="count it by hand"):
+        rw.counter_loop(DATE_LOOP.replace("DATEADD(day", "DATEADD(hour"), parse("SELECT @DateCounter AS d"), [], "r")

@@ -135,13 +135,14 @@ def statement_shape(tree) -> str | None:
     return None
 
 
-def _scd2_tables(trees) -> set[str]:
+def _scd2_tables(trees) -> tuple[set[str], set[str]]:
     """Tables a hand-written SCD type 2 load keeps history in: in the same SQL, an UPDATE joined to the source that
     closes the current row, and an INSERT into the same table. It closes the row when it sets only variables, dates
     and literals, or when it sets a column its WHERE finds the current row by (SET [Valid To] = s.[Valid From]
-    WHERE [Valid To] = @EndOfTime, or ... IS NULL)."""
+    WHERE [Valid To] = @EndOfTime, or ... IS NULL). The second set: those whose new rows bring their own validity,
+    the UPDATE closing with a value from them (s.[Valid From]) rather than the load's time."""
     from sqlglot import exp
-    closed, inserted = set(), set()
+    closed, inserted, versions = set(), set(), set()
     for tree in trees:
         if isinstance(tree, exp.Update) and (tree.args.get("from_") or tree.args.get("from") or tree.args.get("joins")):
             sets = [e for e in tree.expressions if isinstance(e, exp.EQ)]
@@ -153,9 +154,12 @@ def _scd2_tables(trees) -> set[str]:
                 and not c.expression.find(exp.Column) for c in where.find_all(exp.EQ, exp.Is))
             if values and (current or not any(v.find(exp.Column) for v in values)):
                 closed |= sql_tables(tree.sql(dialect="tsql"))[1]
+                alias = tree.this.alias_or_name.lower()
+                if any(isinstance(v, exp.Column) and v.table and v.table.lower() != alias for v in values):
+                    versions |= sql_tables(tree.sql(dialect="tsql"))[1]
         elif isinstance(tree, exp.Insert):
             inserted |= sql_tables(tree.sql(dialect="tsql"))[1]
-    return closed & inserted
+    return closed & inserted, versions & inserted
 
 
 _TEMP = re.compile(r"#\w+")
@@ -250,7 +254,7 @@ def _sql_statements(sql: str) -> list[tuple[frozenset[str], frozenset[str], str 
     """(reads, writes, shape) per statement, reads also for statements that write nothing. A temp table carries
     what was read to fill it to the statements that read it. A hand-written SCD type 2 is shaped scd."""
     trees = flatten(_parse(sql))
-    scd = _scd2_tables([t for t in trees if not isinstance(t, str)])
+    scd, scd_rows = _scd2_tables([t for t in trees if not isinstance(t, str)])
     temps: dict[str, frozenset[str]] = {}
     shapes: dict[str, str] = {}              # a temp table filled by an aggregate makes what reads it one
     fetched = _cursor_variables(sql)
@@ -279,7 +283,7 @@ def _sql_statements(sql: str) -> list[tuple[frozenset[str], frozenset[str], str 
             if shape == "aggregate" or any(shapes.get(x) == "aggregate" for x in read_temps):
                 shapes[t] = "aggregate"
         if scd & w:
-            shape = "scd"
+            shape = "scd_rows" if scd_rows & w else "scd"
         out.append((r, w, shape))
     for _, select in _CURSOR.findall(sql):   # what a cursor reads is read, whatever its rows go to
         out.append((sql_tables(select)[0], frozenset(), None))
@@ -332,14 +336,15 @@ def _real(tables) -> set[str]:
 
 # --------------------------------------------------------------------------------- procedures --
 
-_CREATE_PROC = re.compile(r"\bCREATE\s+(?:OR\s+ALTER\s+)?PROC(?:EDURE)?\s+(\[?[\w]+\]?(?:\.\[?[\w]+\]?)?)(.*?)\bAS\b(.*)",
-                          re.I | re.S)
+_CREATE_PROC = re.compile(r"\bCREATE\s+(?:OR\s+ALTER\s+)?PROC(?:EDURE)?\s+(\[?[\w]+\]?(?:\.\[?[\w]+\]?)?)(.*?)"
+                          r"\bAS\b(?!\s+(?:OWNER|CALLER|SELF|'))(.*)", re.I | re.S)   # not WITH EXECUTE AS OWNER
 
 
 def read_procedures(root) -> dict[str, tuple[str, str]]:
     """Stored procedures in a database project: every .sql file below root with CREATE PROCEDURE. The database
     is the file's USE statement, else the first folder below root (sql/<DB>/Procedures/x.sql, as SSDT projects
-    and scripted databases lay them out). Returns db.schema.name (lower case) -> (db, body)."""
+    and scripted databases lay them out). Returns db.schema.name (lower case) -> (db, body, parameters), the
+    parameters as (@name, type) in order."""
     from pathlib import Path
     root = Path(root)
     out = {}
@@ -353,7 +358,9 @@ def read_procedures(root) -> dict[str, tuple[str, str]]:
         db = (use.group(1) if use else parts[0] if len(parts) > 1 else "").lower()
         name = [p.strip("[]").lower() for p in m.group(1).split(".")]
         name = (["dbo"] if len(name) == 1 else []) + name
-        out[f"{db or UNKNOWN_DB}.{'.'.join(name)}"] = (db or UNKNOWN_DB, m.group(3))
+        head = re.split(r"\bWITH\b", m.group(2), maxsplit=1, flags=re.I)[0]
+        params = re.findall(r"(@\w+)\s+(?:AS\s+)?(\[?\w+\]?(?:\s*\([^)]*\))?)", head)
+        out[f"{db or UNKNOWN_DB}.{'.'.join(name)}"] = (db or UNKNOWN_DB, m.group(3), params)
     return out
 
 
@@ -532,6 +539,12 @@ def unit_of(table: str, units) -> str:
     return f"{db}.{schema}" if f"{db}.{schema}" in units else db
 
 
+def dbt_name(name: str) -> str:
+    """A table's name as a dbt model or source table is named: no spaces or other signs (Payment Method ->
+    payment_method)."""
+    return re.sub(r"\W+", "_", name).strip("_") or name
+
+
 def source_name(unit: str) -> str:
     """A dbt source's name, or a folder's, for a database or database.schema."""
     return unit.replace(".", "_")
@@ -584,7 +597,7 @@ def _roles(dbs: dict[str, Database], writes: list[Write], facts: dict[str, Packa
         estate_inputs = {_db(i) for w in mine for i in w.inputs} - outside - {name, UNKNOWN_DB}
         dimfact = [t for t in d.tables if dimension_name.match(t.rsplit(".", 1)[-1])
                    or re.match(DIMENSION_SCHEMAS, t.split(".")[1] if t.count(".") == 2 else "", re.I)]
-        merges = shapes.count("merge") + shapes.count("scd")
+        merges = shapes.count("merge") + shapes.count("scd") + shapes.count("scd_rows")
         aggs, copies = shapes.count("aggregate"), shapes.count("copy")
         readers = d.readers - d.writers
         if name in exported:
@@ -784,7 +797,7 @@ def _layer_doc(dbs: dict[str, Database], facts: dict[str, PackageFacts], writes:
                 if t in control and d.layer in LAYERS:   # a control table in a schema that holds data: meta
                     row = {"source": t, "layer": "meta", "target": f"{items['meta'][0]}.{_rest(t)}"}
                 elif dbt and (d.layer == "bronze" or d.layer in LAYERS and d.role in ("archive", "source")):
-                    row["dbt"] = {"source": f"source('{source_name(d.name)}', '{t.rsplit('.', 1)[-1]}')"}
+                    row["dbt"] = {"source": f"source('{source_name(d.name)}', '{dbt_name(t.rsplit('.', 1)[-1])}')"}
                 elif t in models:
                     row["dbt"] = models[t]
                 rows.append(row)
@@ -795,8 +808,12 @@ def _layer_doc(dbs: dict[str, Database], facts: dict[str, PackageFacts], writes:
 def _model(table: str, dbs: dict[str, Database], shapes: set[str], watermarked: bool) -> dict:
     """A dbt model (or snapshot) for a table in silver or gold, with the materialization its loads suggest."""
     d = dbs[_db(table)]
-    name = table.rsplit(".", 1)[-1]
+    name = dbt_name(table.rsplit(".", 1)[-1])
     folder = f"{d.layer}/{d.schema or source_name(d.name)}"
+    if "scd_rows" in shapes:
+        return {"model": f"models/{folder}/{name}.sql", "name": name, "materialized": "incremental",
+                "why": "history that comes with the source's rows (each with its own validity): an incremental model "
+                       "closes the current rows and adds the new ones, as the load did"}
     if "scd" in shapes:
         return {"snapshot": f"snapshots/{folder}/{name}.sql", "name": name,
                 "why": "an SCD component keeps history: a dbt snapshot does the same"}
