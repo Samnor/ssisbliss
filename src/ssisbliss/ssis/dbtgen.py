@@ -10,6 +10,8 @@ a model the translation could not finish is a draft, with what is left marked TO
   SCD type 2 by hand   an UPDATE that closes current rows and an INSERT of new ones: a snapshot, and a model over
                        it with the old table's key and validity columns; when the new rows bring their own validity
                        (SET [Valid To] = s.[Valid From]), an incremental model that does what the procedure did
+  batches of facts     an UPDATE that sets keys in staging before the load: a CTE the load reads; DELETE of the
+                       staged keys before the INSERT: incremental delete+insert on that key; TRUNCATE: a table
   loops                a WHILE loop over a counter: the counter's values as rows; an inline table-valued function
                        is its SELECT, and a procedure's parameters are what the EXEC passes
   data flows           OLE DB sources, Derived Column, Data Conversion, Lookup, Conditional Split, Aggregate,
@@ -314,6 +316,7 @@ class Renderer:
     def __init__(self, resolve: Resolver, model: Model, db: str | None, ctes: set[str] = frozenset()):
         self.resolve, self.model, self.db, self.ctes = resolve, model, db, {c.lower() for c in ctes}
         self.jinja: dict[str, str] = {}
+        self.folded: set[str] = set()      # tables whose UPDATE before the load is a CTE of this model
 
     def _placeholder(self, text: str) -> str:
         key = f"__dbt{len(self.jinja)}__"
@@ -356,7 +359,7 @@ class Renderer:
                 self.model.notes.append("reads its own table: {{ this }} is the table dbt built last time")
                 continue
             ref = self.resolve(full)
-            if ref and full in self.resolve.updated:
+            if ref and full in self.resolve.updated and full not in self.folded:
                 self.model.todo.append(f"reads {full}, which {self.resolve.updated[full]} updates in place before "
                                        f"this load (the source does not have what it sets): fold that UPDATE into "
                                        f"this model")
@@ -430,6 +433,24 @@ def _indent(text: str, n: int = 4) -> str:
     return "\n".join((" " * n + line) if line.strip() else line for line in text.splitlines())
 
 
+def _batch_key(delete) -> tuple[str, str] | None:
+    """(column, table) for DELETE ... WHERE col IN (SELECT col FROM table): the rows of a batch's keys, deleted
+    before the batch is loaded again."""
+    from sqlglot import exp
+    where = delete.args.get("where")
+    cond = where.this if where is not None else None
+    if not isinstance(cond, exp.In) or not isinstance(cond.this, exp.Column) or cond.args.get("query") is None:
+        return None
+    sub = cond.args["query"]
+    sub = sub.this if isinstance(sub, exp.Subquery) else sub
+    if not isinstance(sub, exp.Select) or len(sub.expressions) != 1 or sub.args.get("where") is not None:
+        return None
+    col, src = sub.expressions[0], sub.find(exp.Table)
+    if not isinstance(col, exp.Column) or col.name.lower() != cond.this.name.lower() or src is None:
+        return None
+    return cond.this.name, ".".join(p for p in (src.db, src.name) if p)
+
+
 def _with(ctes: list[tuple[str, str]]) -> str:
     return ("with " + ",\n".join(f"{q(name)} as (\n{_indent(body)}\n)" for name, body in ctes) + "\n") if ctes else ""
 
@@ -449,9 +470,16 @@ def _projection(columns: list[str], table: Table | None, cut: bool, model: Model
         if src is None:
             if c.identity:
                 keys = order or [x for x in columns][:1]
-                out.append(f"cast(row_number() over (order by {', '.join(q(k) for k in keys)}) as {t}) as {q(c.name)}")
-                model.notes.append(f"{c.name} was {c.numbered}: numbered here by {', '.join(keys)}, so its numbers "
-                                   f"differ from the old ones (migrate-verify compares it by the row it stands for)")
+                num = f"row_number() over (order by {', '.join(q(k) for k in keys)})"
+                after = ""
+                if model.materialized == "incremental":
+                    num = (f"{{% if is_incremental() %}}(select coalesce(max({q(c.name)}), 0) from {{{{ this }}}}) + "
+                           f"{{% endif %}}{num}")
+                    after = ", after the highest number already in the table"
+                out.append(f"cast({num} as {t}) as {q(c.name)}")
+                model.notes.append(f"{c.name} was {c.numbered}: numbered here by {', '.join(keys)}{after}, so its "
+                                   f"numbers differ from the old ones (migrate-verify compares it by the row it stands "
+                                   f"for)")
             else:
                 out.append(f"cast(null as {t}) as {q(c.name)}")
                 model.notes.append(f"{c.name} is not loaded: NULL here (the old table may have given it a default)")
@@ -520,7 +548,7 @@ def _insert_parts(load: Load, r: Renderer, table: Table | None) -> tuple[list[tu
     if loop is not None:
         r.ctes.add("counter")
     r.inline(query, rw.script(load.text))
-    ctes = _temp_ctes(query, load, r)
+    ctes = _staged_ctes(query, load, r) + _temp_ctes(query, load, r)
     if loop is not None:
         ctes.insert(0, ("counter", _counter(loop, load, r)))
     key = "with_" if "with_" in query.arg_types else "with"
@@ -537,6 +565,74 @@ def _insert_parts(load: Load, r: Renderer, table: Table | None) -> tuple[list[tu
                 ctes.append((c.alias_or_name, r.sql(c.this)))
         query.set(key, None)
     return ctes, r.sql(query), cols or [p.alias_or_name for p in first.expressions]
+
+
+def _temporary(tbl) -> bool:
+    from sqlglot import exp
+    return tbl.name.startswith("#") or (isinstance(tbl.this, exp.Identifier) and bool(tbl.this.args.get("temporary")))
+
+
+def _updates_before(load: Load, r: Renderer) -> dict[str, list]:
+    """db.schema.table -> the UPDATEs of that table (not a temp table) that run in the same SQL before the load."""
+    from sqlglot import exp
+
+    before = next((i for i, s in enumerate(load.text) if s is load.tree), len(load.text))
+    out: dict[str, list] = {}
+    for s in load.text[:before]:
+        if not isinstance(s, exp.Update):
+            continue
+        source = s.args.get("from_") or s.args.get("from")
+        tbl = next((t for t in source.find_all(exp.Table) if t.alias_or_name.lower() == s.this.name.lower()), None) \
+            if source is not None else None
+        tbl = tbl or s.this
+        if _temporary(tbl):
+            continue
+        full = qualified(table_name([p for p in (tbl.db, tbl.name) if p]), r.db).lower()
+        out.setdefault(full, []).append(s)
+    return out
+
+
+def _staged_ctes(query, load: Load, r: Renderer) -> list[tuple[str, str]]:
+    """A CTE for each table the query reads that the same SQL UPDATEs first, as a staging table whose keys are
+    looked up before the load: the table's rows as landed, then each UPDATE folded in as a CASE (fold_update).
+    The query then reads the CTE."""
+    from sqlglot import exp
+
+    from . import tsqlrewrite as rw
+    ups = _updates_before(load, r)
+    if not ups:
+        return []
+    out, done = [], {}
+    for tbl in list(query.find_all(exp.Table)):
+        if not tbl.name or _temporary(tbl):
+            continue
+        full = qualified(table_name([p for p in (tbl.db, tbl.name) if p]), r.db).lower()
+        if full not in ups or full == r.model.table:
+            continue
+        if full not in done:
+            ddl = r.resolve.ddl.get(full)
+            if ddl is None:
+                raise _Unfinished(f"{load.where} updates {full} before the load, and --sql has no CREATE TABLE for "
+                                  f"it: its columns are needed to fold the UPDATE in")
+            base = layers.dbt_name(full.split(".")[-1])
+            names = [f"{base}_landed"] + [f"{base}_{k}" for k in range(1, len(ups[full]))] + [base]
+            r.folded.add(full)
+            r.ctes |= {n.lower() for n in names}
+            schema, name = full.split(".")[1:]
+            out.append((names[0], r.sql(exp.select("*").from_(exp.table_(name, db=schema)))))
+            columns = [c.name for c in ddl.columns]
+            for u, prev, cte in zip(ups[full], names[:-1], names[1:], strict=True):
+                out.append((cte, r.sql(rw.fold_update(u, prev, columns, {}, r.model.notes))))
+            r.model.notes.append(f"{load.where} set columns of {full} (an UPDATE) before reading it: the UPDATE is "
+                                 f"folded in as the CTE {base}, which the load reads")
+            done[full] = base
+        alias = tbl.alias
+        tbl.set("this", exp.to_identifier(done[full]))
+        tbl.set("db", None)
+        tbl.set("catalog", None)
+        if not alias:
+            tbl.set("alias", exp.TableAlias(this=exp.to_identifier(tbl.name)))
+    return out
 
 
 def _counter(loop, load: Load, r: Renderer) -> str:
@@ -686,11 +782,18 @@ def merge_model(m: Model, load: Load, r: Renderer, table: Table | None) -> None:
             deletes = True
     if not inserts:
         raise _Unfinished("a MERGE without WHEN NOT MATCHED THEN INSERT")
-    src = r.sql(using.this) if isinstance(using, exp.Subquery) else r.sql(exp.select("*").from_(using.copy()))
+    if load.text:                       # variables in the values, set earlier in the same SQL
+        from . import tsqlrewrite as rw
+        values = exp.select(*[v.copy() for _, v in inserts])
+        r.inline(values, rw.script(load.text))
+        inserts = [(c, v) for (c, _), v in zip(inserts, values.expressions, strict=True)]
+    reads = using.this.copy() if isinstance(using, exp.Subquery) else exp.select("*").from_(using.copy())
+    staged = _staged_ctes(reads, load, r)
+    src = r.sql(reads)
     lines = [f"{r.sql(v)} as {q(c)}" for c, v in inserts]
     m.loads.append(load.where)
     key_cols = [t for t, _ in keys]
-    m.config.update({"unique_key": key_cols[0] if len(key_cols) == 1 else key_cols})
+    m.config.update({"unique_key": q(key_cols[0]) if len(key_cols) == 1 else [q(k) for k in key_cols]})
     m.materialized = "incremental"
     if conditional:
         m.notes.append(f"the MERGE updated a matched row only when {' and '.join(conditional)}; dbt's merge updates "
@@ -701,7 +804,7 @@ def merge_model(m: Model, load: Load, r: Renderer, table: Table | None) -> None:
     if set(c.lower() for c, _ in inserts) - {u.lower() for u in updates} - {k.lower() for k in key_cols}:
         m.notes.append("columns the MERGE only inserted are updated too by dbt's merge")
     ident = next((c for c in table.columns if c.identity), None) if table else None
-    body = _with([(s_alias, src), ("loaded", _select(lines, q(s_alias)))])
+    body = _with(staged + [(s_alias, src), ("loaded", _select(lines, q(s_alias)))])
     cols = [c for c, _ in inserts]
     if ident is None:
         m.sql = body + _select(_projection(cols, table, False, m), "loaded")
@@ -1248,9 +1351,19 @@ def scaffold(packages: dict[str, Package], settings, procedures: dict, ddl: dict
             m.sql = "select 1 as todo  -- TODO: see the notes above"
         elif m.sql:
             _check_warehouse(m)
+            _check_variables(m)
         models.append(m)
     files = _files(models, resolve, rows, doc, name)
     return {"models": models, "files": files, "doc": doc}
+
+
+def _check_variables(m: Model) -> None:
+    """A model is one SELECT: a T-SQL variable left in it (one the translation did not put in) fails the run."""
+    text = re.sub(r"\{#.*?#\}|'(?:[^']|'')*'|\[[^\]]*\]|--[^\n]*", "", m.sql, flags=re.S)
+    left = sorted(set(re.findall(r"(?<![@\w])@\w+", text)))
+    if left:
+        m.todo.append(f"{', '.join(left)} left in the SQL: a dbt model has no variables; put in its value, a "
+                      f"var(), or a column")
 
 
 def _check_warehouse(m: Model) -> None:
@@ -1269,12 +1382,16 @@ def _translate(m: Model, loads: list[Load], resolve: Resolver, table: Table | No
     from sqlglot import exp
     if not loads:
         raise _Unfinished("no package loads this table that the files show")
-    writes = []
+    writes, emptied, batch = [], None, None
     for load in loads:
         t = load.tree
         if load.raw:
             raise _Unfinished(f"{load.where}: SQL that did not parse writes it")
         if isinstance(t, exp.TruncateTable) or (isinstance(t, exp.Delete) and t.args.get("where") is None):
+            emptied = load
+            continue
+        if isinstance(t, exp.Delete) and _batch_key(t):
+            batch = (load.where, *_batch_key(t))
             continue
         if isinstance(t, exp.Delete):
             m.notes.append(f"{load.where} deleted part of the table before loading it again: rebuilt in full here, "
@@ -1308,6 +1425,18 @@ def _translate(m: Model, loads: list[Load], resolve: Resolver, table: Table | No
                               f"the model")
         after.append(u)
     writes = [w for w in writes if w not in after]
+    if batch is not None:
+        where, key, staged = batch
+        m.materialized = "incremental"
+        m.config.update({"incremental_strategy": "delete+insert", "unique_key": q(key)})
+        m.notes.append(f"{where} deleted the rows whose {key} is in {staged} before loading them again: an "
+                       f"incremental model with delete+insert on {key} does the same")
+    elif emptied is not None and m.materialized == "incremental":
+        m.materialized = "table"
+        m.notes.append(f"{emptied.where} empties the table before each load: a table model, built again each run")
+    elif m.materialized == "incremental" and not any(isinstance(w.tree, exp.Merge) for w in writes):
+        m.notes.append("each run adds the rows the load reads, as the INSERT did: an incremental model that appends "
+                       "(the source holds only the rows staged since the last run)")
     merges = [w for w in writes if isinstance(w.tree, exp.Merge)]
     if merges:
         if len(writes) > 1:
@@ -1372,9 +1501,11 @@ def _tests(m: Model, table: Table | None) -> list[dict]:
     out = []
     keys = [c for c in table.columns if c.key]
     unique_key = m.config.get("unique_key")
+    if m.config.get("incremental_strategy") == "delete+insert":
+        unique_key = None                   # the key of a batch (an invoice), which many rows share
     for c in table.columns:
         tests = []
-        if (len(keys) == 1 and c is keys[0]) or (isinstance(unique_key, str) and unique_key.lower() == c.name.lower()):
+        if (len(keys) == 1 and c is keys[0]) or (isinstance(unique_key, str) and unique_key.strip("[]").lower() == c.name.lower()):
             tests.append("unique")
         if not c.nullable:
             tests.append("not_null")

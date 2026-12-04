@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `ssisbliss migrate-dbt` translates facts loaded as Wide World Importers loads them. An `UPDATE` that sets
+  dimension keys in a staging table before the load, in the same procedure, becomes a CTE the model reads.
+  `DELETE ... WHERE k IN (SELECT k FROM staging)` before an `INSERT` becomes an incremental model with
+  `delete+insert` on `k`, with no `unique` test on `k`. A `TRUNCATE` before the load makes a table model. In an
+  incremental model, an IDENTITY or sequence key continues after the highest number already in the table.
+  `unique_key` is given in brackets, which dbt-sqlserver needs for names with spaces. A MERGE's values get their
+  variables put in, and a model that still holds a T-SQL variable is a draft.
 - `ssisbliss migrate-dbt` translates an SCD type 2 whose new rows bring their own validity (the `UPDATE` closes
   current rows with `s.[Valid From]`) as an incremental model that closes and adds rows as the procedure did. A
   dbt snapshot is no longer used for it, and `migrate-layers` plans it that way. A `WHILE` loop that steps a counter

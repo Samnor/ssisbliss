@@ -515,3 +515,91 @@ def test_wwi_like_dimensions_become_dbt_models(capsys, tmp_path):
     # the fact reads staging the package gave its keys in place: the source does not have them, so it says so
     sale = status["models/gold/wwi_dw_fact/sale.sql"]
     assert sale["status"] == "draft" and any("updates in place" in t for t in sale["todo"]), sale
+
+
+WWI_FACT_DDL = {
+    "Integration/Tables/Sale_Staging.sql": "CREATE TABLE [Integration].[Sale_Staging] ([Sale Staging Key] BIGINT "
+                                           "IDENTITY (1, 1) NOT NULL, [City Key] INT NULL, [WWI City ID] INT NULL, "
+                                           "[WWI Invoice ID] INT NULL, [Quantity] INT NULL, "
+                                           "[Last Modified When] DATETIME2 (7) NULL);",
+    "Fact/Tables/Sale.sql": "CREATE TABLE [Fact].[Sale] ([Sale Key] BIGINT DEFAULT (NEXT VALUE FOR "
+                            "[Sequences].[SaleKey]) NOT NULL, [City Key] INT NOT NULL, [WWI Invoice ID] INT NOT NULL, "
+                            "[Quantity] INT NOT NULL, [Lineage Key] INT NOT NULL, "
+                            "CONSTRAINT [PK_Fact_Sale] PRIMARY KEY CLUSTERED ([Sale Key] ASC));",
+    "Integration/Tables/Movement_Staging.sql": "CREATE TABLE [Integration].[Movement_Staging] ([City Key] INT NULL, "
+                                               "[WWI City ID] INT NULL, [WWI Movement ID] INT NULL);",
+    "Fact/Tables/Movement.sql": "CREATE TABLE [Fact].[Movement] ([Movement Key] BIGINT IDENTITY (1, 1) NOT NULL, "
+                                "[City Key] INT NOT NULL, [WWI Movement ID] INT NOT NULL, [Lineage Key] INT NOT NULL);",
+    "Integration/Stored Procedures/MigrateStagedSaleData.sql": """
+CREATE PROCEDURE Integration.MigrateStagedSaleData
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    DECLARE @LineageKey int = (SELECT TOP(1) [Lineage Key] FROM Integration.Lineage WHERE [Table Name] = N'Sale');
+    UPDATE s
+        SET s.[City Key] = COALESCE((SELECT TOP(1) c.[City Key] FROM Dimension.City AS c
+                                     WHERE c.[WWI City ID] = s.[WWI City ID]
+                                     AND s.[Last Modified When] > c.[Valid From]
+                                     AND s.[Last Modified When] <= c.[Valid To]
+                                     ORDER BY c.[Valid From]), 0)
+    FROM Integration.Sale_Staging AS s;
+    DELETE s FROM Fact.Sale AS s WHERE s.[WWI Invoice ID] IN (SELECT [WWI Invoice ID] FROM Integration.Sale_Staging);
+    INSERT Fact.Sale ([City Key], [WWI Invoice ID], Quantity, [Lineage Key])
+    SELECT [City Key], [WWI Invoice ID], Quantity, @LineageKey FROM Integration.Sale_Staging;
+END;""",
+    "Integration/Stored Procedures/MigrateStagedMovementData.sql": """
+CREATE PROCEDURE Integration.MigrateStagedMovementData
+AS
+BEGIN
+    DECLARE @LineageKey int = (SELECT TOP(1) [Lineage Key] FROM Integration.Lineage WHERE [Table Name] = N'Movement');
+    UPDATE m SET m.[City Key] = COALESCE((SELECT TOP(1) c.[City Key] FROM Dimension.City AS c
+                                          WHERE c.[WWI City ID] = m.[WWI City ID] ORDER BY c.[Valid To] DESC), 0)
+    FROM Integration.Movement_Staging AS m;
+    MERGE Fact.Movement AS m
+    USING Integration.Movement_Staging AS ms ON m.[WWI Movement ID] = ms.[WWI Movement ID]
+    WHEN MATCHED THEN UPDATE SET m.[City Key] = ms.[City Key], m.[Lineage Key] = @LineageKey
+    WHEN NOT MATCHED THEN INSERT ([City Key], [WWI Movement ID], [Lineage Key])
+        VALUES (ms.[City Key], ms.[WWI Movement ID], @LineageKey);
+END;""",
+}
+
+
+def test_wwi_like_facts_look_up_their_keys(capsys, tmp_path):
+    """WWI's facts: the procedure looks up the dimension keys in staging (an UPDATE), deletes the staged invoices
+    and inserts them again, or MERGEs. The lookup becomes a CTE; the batch, delete+insert on its key."""
+    (tmp_path / "ssis").mkdir()
+    sql = ["INSERT INTO Integration.Lineage (TableName, Started) VALUES (N'Sale', SYSDATETIME())",
+           "EXEC Integration.MigrateStagedCityData;", "EXEC Integration.MigrateStagedSaleData;",
+           "EXEC Integration.MigrateStagedMovementData;"]
+    flows = WWI_FLOWS + [("SELECT CityID, MovementID FROM Warehouse.Movements", "[Integration].[Movement_Staging]")]
+    (tmp_path / "ssis" / "DailyETL.dtsx").write_bytes(_package(flows, sql))
+    for rel, text in (WWI_DDL | WWI_FACT_DDL).items():
+        f = tmp_path / "sql" / "WWI_DW" / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text)
+    code, doc = run(capsys, "migrate-dbt", "--dir", str(tmp_path / "ssis"), "--sql", str(tmp_path / "sql"),
+                    "--out", str(tmp_path / "dbt"))
+    assert code == 0, doc
+    status = {m["model"]: m for m in doc["models"]}
+    sale_doc = status["models/gold/wwi_dw_fact/sale.sql"]
+    assert sale_doc["status"] == "review", (sale_doc["todo"], sale_doc["notes"])
+    sale = (tmp_path / "dbt" / "models/gold/wwi_dw_fact/sale.sql").read_text()
+    assert "incremental_strategy='delete+insert', unique_key='[WWI Invoice ID]'" in sale
+    assert "sale_staging_landed as (" in sale and "FROM sale_staging_landed AS s" in sale
+    assert "FROM {{ ref('city') }} AS c" in sale and "s.[Last Modified When] > c.[Valid From]" in sale
+    assert "FROM sale_staging AS" in sale and "{{ var('lineage_key', 0) }} AS [Lineage Key]" in sale
+    assert "(select coalesce(max([Sale Key]), 0) from {{ this }}) + {% endif %}row_number()" in sale
+    tests = (tmp_path / "dbt" / "models/gold/wwi_dw_fact/_tests.yml").read_text()
+    invoice = tests.split('"WWI Invoice ID"')[1].split("- name")[0]
+    assert "unique" not in invoice                                       # an invoice has many lines
+    movement = (tmp_path / "dbt" / "models/gold/wwi_dw_fact/movement.sql").read_text()
+    assert status["models/gold/wwi_dw_fact/movement.sql"]["status"] == "review"
+    assert "unique_key='[WWI Movement ID]'" in movement and "movement_staging_landed as (" in movement
+    assert "@LineageKey" not in movement.split("#}")[1] and "{{ var('lineage_key', 0) }}" in movement
+
+
+def test_a_variable_left_in_a_model_is_a_todo():
+    from ssisbliss.ssis.dbtgen import Model, _check_variables
+    m = Model("db.dbo.t", "t", "models/t.sql", sql="{# @a in a note #}\nselect @b as x, '@c' as y, [@d] as z, @@e")
+    _check_variables(m)
+    assert m.todo == ["@b left in the SQL: a dbt model has no variables; put in its value, a var(), or a column"]

@@ -139,6 +139,9 @@ T-SQL. It writes files below `--out` and changes no server.
 |---|---|
 | `INSERT ... SELECT` | its SELECT. CTEs are kept and temp tables (`#x`) become CTEs. Several loads into one table are joined with `UNION ALL` |
 | `MERGE` | an `incremental` model on the MERGE's key. An IDENTITY key keeps its numbers, and new rows get the next ones |
+| `DELETE ... WHERE k IN (SELECT k FROM staging)`, then an `INSERT` from staging | an `incremental` model with `delete+insert` on `k`: each run replaces the staged batches (invoices, orders) whole. `k` gets no `unique` test, because a batch has many rows |
+| `TRUNCATE`, then an `INSERT` | a `table` model, built again each run, even where the layer plan said incremental |
+| an `INSERT` from staging into a table planned as incremental | an `incremental` model that appends. An IDENTITY or sequence key is numbered after the highest number already in the table |
 | a hand-written SCD type 2: an `UPDATE` that closes current rows with the load's time (`SET ValidTo = @now`), then an `INSERT` of new ones | a `check` snapshot on the compared columns, and a model over it with the old key and validity columns |
 | a hand-written SCD type 2 whose new rows bring their own validity: the `UPDATE` closes with a value from them (`SET [Valid To] = s.[Valid From]`) | an `incremental` model on the table's key. Its later runs read the rows the `UPDATE` changes from `{{ this }}`, and the new rows, numbered after the last key. dbt merges both. A snapshot would date each version by the run, and takes one row per key a run |
 | a data flow | CTEs, one per component. Supported: OLE DB source, Derived Column, Data Conversion, Lookup, Conditional Split, Aggregate, Multicast, Row Count and Sort. SSIS expressions become T-SQL |
@@ -157,6 +160,7 @@ rewrite has a condition, and when the condition does not hold, the model is a dr
 | a recursive CTE | the CTE unrolled one level at a time, joined with `UNION ALL` | `OPTION (MAXRECURSION n)` gives a depth of 32 or less: SQL Server fails past it, so no row is lost |
 | a temp table made with `CREATE`, filled by `INSERT` and changed by `UPDATE` | one CTE per step. An `UPDATE` is a `CASE` per column, over a `LEFT JOIN` for its `FROM` | the joins match each row at most once |
 | an `UPDATE` of the loaded table after its `INSERT`, in the same procedure | the same, as a CTE after the load | the same |
+| an `UPDATE` of a staging table before the load reads it, in the same procedure (dimension keys looked up in place) | the staging table's rows as landed, then the `UPDATE` as a CTE, which the load reads. A lookup by correlated subquery stays one | the staging table is in `--sql`. An `UPDATE` in another task or procedure leaves the model a draft |
 | a cursor that inserts one row per fetch, with a running sum | the cursor's SELECT as a CTE, and the sum as `SUM() OVER (ORDER BY ...)` | the cursor has `ORDER BY`, and the sum starts from a constant |
 | `STUFF((SELECT ', ' + x ... FOR XML PATH('')), 1, 2, '')` | `STRING_AGG(x, ', ') WITHIN GROUP (ORDER BY ...)` | the same text unless a value holds `&`, `<` or `>` |
 | `PIVOT` | a `CASE` per value with `GROUP BY` | always |
@@ -171,6 +175,9 @@ Rows counted from system views come from `ssisbliss_rows()`, a macro of generate
 Warehouse does not run something in a model, that model is a draft with a TODO. Anything the pages leave open
 is listed under `warehouse`. Tests come from what the old tables enforced: `not_null` and `unique` from NOT NULL
 columns, primary keys and MERGE keys. A Warehouse does not enforce keys.
+
+A T-SQL variable still in a model's SQL after the translation makes the model a draft: a dbt model has no
+variables, and the run would fail.
 
 Every model starts with the package and task that loaded the old table, and with what to check (`NOTE`,
 `WAREHOUSE`, `TODO`). Each model has a status in the output and in the project's `README.md`:
@@ -514,8 +521,29 @@ The date dimension got 365 days and no duplicates. Learned:
     in place first. The source has no keys, so the models would have loaded empty keys and been marked "review". A
     model that reads a table updated in place is now a draft, until those lookups are folded into it.
 
+**2026-12-04, the facts translated.** All six Wide World Importers facts are now models to review, so all 14
+models translate and none is a draft. Two runs on fabricsim, with rows of our own in bronze, did what the
+procedures do. The second run replaced a sale's two lines with its one new line, and kept the other invoices. It
+looked up the city's second version for rows modified after it began. It updated a movement in place, keeping its
+key, appended transactions, and rebuilt stock holdings. Learned:
+  - **The lookup is part of the load.** Each procedure first sets the dimension keys in staging (`UPDATE s SET
+    [City Key] = (SELECT TOP(1) ...)`) and then reads staging. That `UPDATE` is now a CTE over the staged rows, so
+    the fact model looks the keys up itself. The pattern for temp tables was already there; a staging table in the
+    same procedure is the same case.
+  - **A full rebuild was wrong for a batch.** `DELETE ... WHERE [WWI Invoice ID] IN (SELECT ... FROM staging)` had
+    become a full rebuild. That gives the same rows only while the source keeps every row, and WWI's staging holds
+    only what changed since the last cutoff. It is now dbt's `delete+insert` on the invoice. The rebuild stays for
+    other partial deletes, with its note.
+  - **Incremental needs numbers that continue.** An identity numbered with `row_number()` started from 1 again on
+    each run of an incremental model. Numbers now start after the highest already in the table.
+  - **dbt-sqlserver does not quote `unique_key`.** `unique_key='WWI Invoice ID'` gave a syntax error on the second
+    run only, because the first run creates the table and uses no key. Keys are now given in brackets. A first run
+    proves less than a second.
+  - **A variable slipped past every check.** The MERGE path left `@LineageKey` in the SQL, and `migrate-check`
+    reported nothing, because a variable is valid T-SQL. fabricsim failed on it. A variable left in a model now
+    makes it a draft.
+
 Next, and still without Fabric:
-- Translating Wide World Importers' facts: the staging lookups folded into the fact models. Then the answer key
-  from a run in the lab, and `migrate-verify` on fabricsim.
+- The answer key from a run of Wide World Importers in the lab, and `migrate-verify` on fabricsim.
 - Spark SQL for dbt-fabricspark, where silver and gold are Lakehouses.
 - `MERGE` with `OUTPUT` into an audit table, and procedures that call other procedures.
